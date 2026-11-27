@@ -15,6 +15,13 @@ pub struct Registry {
     types: BTreeMap<String, BTreeMap<Version, Arc<dyn Plugin>>>,
     /// Bound to new projects by default.
     defaults: Vec<String>,
+    /// Families, by manifest id: one plugin serving every type
+    /// `<id>:<name>`, whatever version a binding of it is at. The host makes
+    /// such bindings itself, one per thing outside it that serves tools, and
+    /// moves their versions as what they serve changes. Only
+    /// [`Registry::resolve`] finds them: nothing that binds by type name or
+    /// lists the types a user may choose from sees a family.
+    families: BTreeMap<String, Arc<dyn Plugin>>,
 }
 
 /// A semver, ordered by its numeric core and then by the presence of a
@@ -62,6 +69,8 @@ pub enum RegisterError {
     DaemonMissing(String),
     #[error("`{0}` implements a daemon but does not request the `daemon` capability")]
     DaemonUndeclared(String),
+    #[error("`{0}` is a family, which can export, import or run a daemon for no binding")]
+    FamilyLinked(String),
 }
 
 fn list(errors: &[ManifestError]) -> String {
@@ -116,6 +125,9 @@ impl Registry {
             _ => {}
         }
 
+        if self.families.contains_key(&manifest.id) {
+            return Err(RegisterError::Duplicate(manifest.id, manifest.version));
+        }
         let versions = self.types.entry(manifest.id.clone()).or_default();
         let version = Version::parse(&manifest.version);
         if versions.contains_key(&version) {
@@ -126,6 +138,51 @@ impl Registry {
             self.defaults.push(manifest.id);
         }
         Ok(())
+    }
+
+    /// Registers a family: `plugin` serves every type `<manifest id>:<name>`.
+    /// Its manifest obeys the same rules as any other's, and the family
+    /// declares no exports, imports or daemon, which a per-binding type could
+    /// not share.
+    pub fn register_family(&mut self, plugin: Arc<dyn Plugin>) -> Result<(), RegisterError> {
+        let manifest = plugin.manifest().clone();
+        manifest.check().map_err(RegisterError::Manifest)?;
+        plugin
+            .validate(manifest.config.default.clone())
+            .map_err(|errors| {
+                RegisterError::DefaultRefused(
+                    errors
+                        .iter()
+                        .map(|error| format!("{} {}", error.path, error.message))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
+            })?;
+        if !plugin.exports().is_empty()
+            || !plugin.imports().is_empty()
+            || plugin.daemon().is_some()
+            || manifest.capabilities.daemon.is_some()
+        {
+            return Err(RegisterError::FamilyLinked(manifest.id));
+        }
+        if self.families.contains_key(&manifest.id) || self.types.contains_key(&manifest.id) {
+            return Err(RegisterError::Duplicate(manifest.id, manifest.version));
+        }
+        self.families.insert(manifest.id, plugin);
+        Ok(())
+    }
+
+    /// What serves a binding of `id` at `version`: that exact version of the
+    /// type, or, for `<family>:<name>`, the family, at any version. What run
+    /// start opens a binding with.
+    pub fn resolve(&self, id: &str, version: &str) -> Option<Arc<dyn Plugin>> {
+        self.get(id, version).or_else(|| {
+            let (family, name) = id.split_once(':')?;
+            if name.is_empty() {
+                return None;
+            }
+            self.families.get(family).map(Arc::clone)
+        })
     }
 
     /// The newest version of a type.

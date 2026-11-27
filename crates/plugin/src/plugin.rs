@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use crate::daemon::SharedDaemon;
 use crate::environments::SharedProvider;
 use crate::events::SessionEvent;
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, ToolDefinition};
 use crate::notice::{Notices, Pending};
 use crate::types::{
     ConfigError, Content, Delivery, Json, Message, Phase, PostError, ToolCall, ToolResult,
@@ -68,6 +68,14 @@ impl SessionCtx {
 pub trait Plugin: Send + Sync + 'static {
     /// Static data, read without calling anything else.
     fn manifest(&self) -> &Manifest;
+
+    /// The tools a binding with `config` (normalized) has, in the order the
+    /// model is shown them. The manifest's own for every plugin whose tools
+    /// are fixed; a plugin whose tools come from its config overrides it, and
+    /// answers for those tools obeying [`crate::manifest::check_tools`].
+    fn tools(&self, _config: &Json) -> Vec<ToolDefinition> {
+        self.manifest().tools.clone()
+    }
 
     /// Interfaces this plugin exports to other bindings
     /// (`faber:environments/handle`). In v1 only built-ins export.

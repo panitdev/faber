@@ -81,3 +81,5 @@ surge = { git = "https://github.com/panitdev/surge", rev = "69f6c2aad1f1683a417d
 # Mints access tokens against a fake authorization server in the external API's tests.
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 tower = { version = "0.5", features = ["util"] }
+# Paused time, for timeouts measured in minutes and memories kept for hours.
+tokio = { version = "1", features = ["test-util"] }

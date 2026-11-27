@@ -547,3 +547,110 @@ async fn only_started_bindings_that_ask_for_events_listen() {
         .collect();
     assert_eq!(listeners, [("alpha".to_owned(), json!({ "n": 1 }))]);
 }
+
+/// A plugin whose tools are its config: a list of tool definitions.
+struct Family {
+    manifest: Manifest,
+}
+
+#[async_trait]
+impl Plugin for Family {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    fn tools(&self, config: &Json) -> Vec<plugin::manifest::ToolDefinition> {
+        serde_json::from_value(config.clone()).unwrap_or_default()
+    }
+    async fn open(&self, _: &SessionCtx, _: Phase, _: &Json) -> Result<Vec<Content>, String> {
+        Ok(Vec::new())
+    }
+    async fn handle_tool(&self, ctx: &SessionCtx, _config: &Json, call: ToolCall) -> ToolResult {
+        ToolResult::ok(format!("{} {}", ctx.binding(), call.name))
+    }
+    fn validate(&self, config: Json) -> Result<Json, Vec<ConfigError>> {
+        Ok(config)
+    }
+    fn migrate(&self, config: Json, _from: u32) -> Result<Json, Vec<ConfigError>> {
+        Ok(config)
+    }
+    fn on_changed(&self, _: &Json, _: &Json) -> Vec<Message> {
+        Vec::new()
+    }
+    fn on_removed(&self, _: &Json) -> Vec<Message> {
+        Vec::new()
+    }
+}
+
+fn family() -> Family {
+    Family {
+        manifest: serde_json::from_value(json!({
+            "id": "remote",
+            "name": "remote",
+            "version": "1.0.0",
+            "description": "",
+            "config": { "version": 1, "schema": { "type": "array" }, "default": [] }
+        }))
+        .unwrap(),
+    }
+}
+
+/// A family serves `<id>:<name>` at whatever version its binding is at, with
+/// the tools its config declares, sent under the family's id; nothing that
+/// looks types up by name alone finds it.
+#[tokio::test]
+async fn a_family_serves_its_bindings_with_the_tools_their_config_declares() {
+    let calls = Arc::new(Calls::default());
+    let mut registry = Registry::new();
+    registry
+        .register(Arc::new(fake("alpha", &calls)), false)
+        .unwrap();
+    registry.register_family(Arc::new(family())).unwrap();
+    assert!(registry.register_family(Arc::new(family())).is_err());
+    assert!(registry.register(Arc::new(family()), false).is_err());
+
+    assert!(registry.resolve("remote:app-1", "1.0.7").is_some());
+    assert!(registry.resolve("remote:", "1.0.0").is_none());
+    assert!(registry.resolve("other:app-1", "1.0.0").is_none());
+    assert!(registry.resolve("alpha", "9.9.9").is_none());
+    assert!(registry.latest("remote:app-1").is_none());
+    assert!(registry.latest("remote").is_none());
+    assert!(registry.manifests().iter().all(|m| m.id != "remote"));
+
+    let tools = json!([{
+        "name": "lookup",
+        "description": "Looks up.",
+        "input_schema": { "type": "object", "properties": { "q": { "type": "string" } }, "required": ["q"] }
+    }]);
+    let mut remote = binding("remote:app-1", 2, tools);
+    remote.version = "1.0.3".into();
+    remote.config_version = 1;
+    let notices = Notices::new();
+    let started = run::start(
+        &registry,
+        "s",
+        &[binding("alpha", 1, json!({})), remote],
+        None,
+        &notices,
+        "",
+    )
+    .await;
+    assert!(
+        started.report.iter().all(|r| r.degraded.is_none()),
+        "{:?}",
+        started.report
+    );
+    let names: Vec<&str> = started.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["alpha__echo", "remote__lookup"]);
+
+    let result = started
+        .dispatcher
+        .invoke("remote__lookup", json!({ "q": "x" }), None)
+        .await;
+    assert_eq!(result, ToolResult::ok("remote:app-1 lookup"));
+    // The schema the config declared is the one checked.
+    let refused = started
+        .dispatcher
+        .invoke("remote__lookup", json!({}), None)
+        .await;
+    assert_eq!(refused.error, Some(Failure::BadRequest));
+}

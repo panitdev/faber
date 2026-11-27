@@ -106,6 +106,10 @@ pub struct ExternalSettings {
     /// `FABER_RETIRED_KEEP_SECS`: how long a retired managed project is kept
     /// before it is deleted.
     pub retired_keep: Duration,
+    /// `FABER_TOOL_TIMEOUT_DEFAULT_SECS` and `FABER_TOOL_TIMEOUT_MAX_SECS`:
+    /// how long a call of an app's tool waits for the app when the tool names
+    /// no timeout, and the longest a tool may name.
+    pub tool_timeouts: crate::integration::ToolTimeouts,
 }
 
 /// Thirty days, the default for both how long a managed project may go idle
@@ -152,8 +156,33 @@ impl ExternalSettings {
                 var("FABER_RETIRED_KEEP_SECS"),
                 THIRTY_DAYS_SECS,
             )?),
+            tool_timeouts: tool_timeouts(&var)?,
         })
     }
+}
+
+fn tool_timeouts(
+    var: &impl Fn(&str) -> Option<String>,
+) -> Result<crate::integration::ToolTimeouts, String> {
+    let timeouts = crate::integration::ToolTimeouts {
+        default: parse_var(
+            "FABER_TOOL_TIMEOUT_DEFAULT_SECS",
+            var("FABER_TOOL_TIMEOUT_DEFAULT_SECS"),
+            crate::integration::TOOL_TIMEOUT_DEFAULT,
+        )?,
+        max: parse_var(
+            "FABER_TOOL_TIMEOUT_MAX_SECS",
+            var("FABER_TOOL_TIMEOUT_MAX_SECS"),
+            crate::integration::TOOL_TIMEOUT_MAX,
+        )?,
+    };
+    if timeouts.default == 0 || timeouts.default > timeouts.max {
+        return Err(format!(
+            "FABER_TOOL_TIMEOUT_DEFAULT_SECS must be from 1 to FABER_TOOL_TIMEOUT_MAX_SECS ({}), not {}",
+            timeouts.max, timeouts.default
+        ));
+    }
+    Ok(timeouts)
 }
 
 /// The resource URI's path is where its metadata lives
@@ -405,6 +434,31 @@ mod tests {
         assert_eq!(read.idle_retire, Duration::from_secs(3600));
         assert_eq!(read.retired_keep, Duration::from_secs(60));
         assert!(external(&[("FABER_IDLE_RETIRE_SECS", "soon")]).is_err());
+    }
+
+    #[test]
+    fn tool_timeouts_default_to_a_minute_capped_at_ten_and_can_be_set() {
+        let read = external(&[]).unwrap();
+        assert_eq!(
+            read.tool_timeouts,
+            crate::integration::ToolTimeouts::default()
+        );
+        assert_eq!(
+            (read.tool_timeouts.default, read.tool_timeouts.max),
+            (60, 600)
+        );
+
+        let read = external(&[
+            ("FABER_TOOL_TIMEOUT_DEFAULT_SECS", "10"),
+            ("FABER_TOOL_TIMEOUT_MAX_SECS", "20"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (read.tool_timeouts.default, read.tool_timeouts.max),
+            (10, 20)
+        );
+        assert!(external(&[("FABER_TOOL_TIMEOUT_DEFAULT_SECS", "0")]).is_err());
+        assert!(external(&[("FABER_TOOL_TIMEOUT_MAX_SECS", "30")]).is_err());
     }
 
     #[test]

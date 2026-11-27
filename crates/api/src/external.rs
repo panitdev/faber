@@ -43,7 +43,7 @@ use uuid::Uuid;
 use crate::{
     auth::SurgeIdentity, config::ExternalSettings, error::AppError, external_events,
     external_sessions, external_stream, integration, managed, model_choice, models::user::User,
-    plugins::daemon::BindingKey, state::AppState,
+    plugins::daemon::BindingKey, remote_tools, state::AppState,
 };
 
 /// Everything on an app's managed project for this user.
@@ -338,6 +338,10 @@ pub fn v1_routes() -> Router<AppState> {
         .route("/projects/{id}/sessions/{sid}", delete(archive_session))
         .route("/projects/{id}/stream", get(project_stream))
         .route("/projects/{id}/sessions/{sid}/stream", get(session_stream))
+        .route(
+            "/projects/{id}/sessions/{sid}/tool-results/{call_id}",
+            post(tool_result),
+        )
 }
 
 /// The body of `POST /external/v1/projects/{id}/sessions`. The key travels
@@ -363,6 +367,22 @@ struct SendMessage {
     dedupe_id: Option<String>,
     #[serde(flatten)]
     model: model_choice::ModelChoice,
+}
+
+/// What a tool result carries: plain text, or a list of content blocks.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ResultContent {
+    Text(String),
+    Blocks(Vec<plugin::Content>),
+}
+
+/// The body of `POST …/sessions/{sid}/tool-results/{call_id}`.
+#[derive(Deserialize)]
+struct ToolResultBody {
+    content: ResultContent,
+    #[serde(default)]
+    is_error: bool,
 }
 
 fn model_required() -> AppError {
@@ -535,6 +555,55 @@ async fn archive_session(
     }
 }
 
+/// `POST …/sessions/{sid}/tool-results/{call_id}`: the app's result for a
+/// `tool_call` event. `sid` is the event's `session_id`, or the session the
+/// app opened that it is under. A call still waiting takes it as its result;
+/// one that already ended, timed out or interrupted, has it told to the
+/// session instead, and answers `late`. An id that is not a call of that
+/// session is a 404, and a call already answered a 409.
+async fn tool_result(
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+    Path((project, session, call_id)): Path<(Uuid, Uuid, String)>,
+    Json(body): Json<ToolResultBody>,
+) -> Response {
+    let result = async {
+        caller_binding(&state, &caller, project).await?;
+        let content = match body.content {
+            ResultContent::Text(text) => vec![plugin::Content::text(text)],
+            ResultContent::Blocks(blocks) => blocks,
+        };
+        let posted = remote_tools::Posted {
+            content,
+            is_error: body.is_error,
+        };
+        state
+            .plugins
+            .integration
+            .answer(project, session, &call_id, posted)
+            .map_err(|error| match error {
+                remote_tools::AnswerError::Unknown => AppError::NotFound,
+                remote_tools::AnswerError::Answered => AppError::Coded {
+                    status: StatusCode::CONFLICT,
+                    code: "already_answered",
+                    message: error.to_string(),
+                    details: None,
+                },
+                remote_tools::AnswerError::TooLarge => AppError::Coded {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    code: "result_too_large",
+                    message: error.to_string(),
+                    details: None,
+                },
+            })
+    }
+    .await;
+    match result {
+        Ok(taken) => Json(json!({ "late": taken == remote_tools::Taken::Late })).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 /// `GET /external/v1/projects/{id}/stream`: server-sent events of every
 /// session of the project, subagents included, each tagged with its session.
 /// While one is open the app counts as there to answer its tool calls.
@@ -700,7 +769,15 @@ async fn put_tools(
     let client_id = caller.token.claims.client_id.as_str();
     let result = async {
         let mut conn = state.db.get().await?;
-        integration::replace_tools(&mut conn, caller.user.id, client_id, project, &tools).await
+        integration::replace_tools(
+            &mut conn,
+            caller.user.id,
+            client_id,
+            project,
+            &tools,
+            state.config.external.tool_timeouts,
+        )
+        .await
     }
     .await;
     match result {
@@ -1033,6 +1110,7 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
                 jwks_cache_ttl: Duration::from_secs(60),
                 idle_retire: Duration::from_secs(60),
                 retired_keep: Duration::from_secs(60),
+                tool_timeouts: Default::default(),
             },
             Some(SERVICE_TOKEN),
         )
@@ -1543,6 +1621,7 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
             jwks_cache_ttl: Duration::from_secs(60),
             idle_retire: Duration::from_secs(60),
             retired_keep: Duration::from_secs(60),
+            tool_timeouts: Default::default(),
         };
         assert!(ExternalApi::from_settings(&settings, None).is_err());
         assert!(ExternalApi::from_settings(&settings, Some(" ")).is_err());

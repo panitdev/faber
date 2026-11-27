@@ -38,7 +38,15 @@ const INTEGRATION_CONFIG_VERSION: i32 = 1;
 /// The plugin type of the binding through which `client_id` serves its
 /// tools to its managed project.
 pub fn integration_type(client_id: &str) -> String {
-    format!("integration:{client_id}")
+    format!("{}:{client_id}", crate::remote_tools::ID)
+}
+
+/// Whether `plugin_type` is an app's integration binding.
+pub fn is_integration_type(plugin_type: &str) -> bool {
+    plugin_type
+        .strip_prefix(crate::remote_tools::ID)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|client| !client.is_empty())
 }
 
 /// A live managed project, with the workspace its sessions live in.

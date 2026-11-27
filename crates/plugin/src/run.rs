@@ -174,7 +174,7 @@ pub async fn start(
             .filter(|entry| !enabled.iter().any(|b| b.plugin == entry.plugin))
         {
             let Some(plugin) = registry
-                .get(&gone.plugin, &gone.version)
+                .resolve(&gone.plugin, &gone.version)
                 .or_else(|| registry.latest(&gone.plugin))
             else {
                 continue;
@@ -187,7 +187,7 @@ pub async fn start(
     // Resolve, normalize and decide a phase for each enabled binding.
     let mut slots: Vec<Slot> = Vec::with_capacity(enabled.len());
     for binding in enabled {
-        let plugin = registry.get(&binding.plugin, &binding.version);
+        let plugin = registry.resolve(&binding.plugin, &binding.version);
         let before = previous.and_then(|previous| previous.entry(&binding.plugin));
 
         let mut slot = Slot {
@@ -336,8 +336,21 @@ pub async fn start(
     let mut routes = HashMap::new();
     for slot in &slots {
         let Some(plugin) = &slot.plugin else { continue };
-        for tool in &plugin.manifest().tools {
-            let sent = manifest::tool_name(&slot.binding.plugin, &tool.name);
+        // Prefixed with the manifest id, which is the binding's type for
+        // every plugin but a family's, whose types (`<family>:<name>`) are not
+        // names a wire takes. A project binds one type of a family at most,
+        // so the prefix still names one binding; a second would be skipped
+        // rather than take over the first one's calls.
+        for tool in plugin.tools(&slot.config) {
+            let sent = manifest::tool_name(&plugin.manifest().id, &tool.name);
+            if routes.contains_key(&sent) {
+                tracing::warn!(
+                    plugin = %slot.binding.plugin,
+                    tool = %sent,
+                    "a tool name another binding already sends; skipped"
+                );
+                continue;
+            }
             tools.push(llm::ToolDef {
                 name: sent.clone(),
                 description: tool.description.clone(),
@@ -350,7 +363,7 @@ pub async fn start(
                     binding: slot.binding.plugin.clone(),
                     order: slot.binding.order,
                     config: slot.config.clone(),
-                    tool: tool.clone(),
+                    tool,
                     degraded: slot.degraded,
                 },
             );
@@ -574,19 +587,11 @@ impl Dispatcher {
                     return;
                 }
             };
-            if let Err(Some(result)) = tx.send(Some(result)) {
-                let text = cut(
-                    &format!(
-                        "A `{sent}` call that was interrupted has since finished. Its result:\n{}",
-                        joined(&result.content)
-                    ),
-                    NOTICE_CAP,
-                );
-                if let Err(error) =
-                    notices.post(&binding, order, Message::system(text), Delivery::OnMessage)
-                {
-                    tracing::warn!(%binding, %error, "late result could not be posted");
-                }
+            if let Err(Some(result)) = tx.send(Some(result))
+                && let Err(error) =
+                    notices.post(&binding, order, late_result(&sent, &result), LATE_DELIVERY)
+            {
+                tracing::warn!(%binding, %error, "late result could not be posted");
             }
         };
         self.runtime.spawn(task.in_current_span());
@@ -603,6 +608,25 @@ impl Dispatcher {
             ),
         }
     }
+}
+
+/// When a [`late_result`] notice lands: before the user's next message, so it
+/// reaches the session even after the run the call was part of has ended.
+pub const LATE_DELIVERY: Delivery = Delivery::OnMessage;
+
+/// The notice a call's result becomes when it arrives after the call ended,
+/// interrupted or given up on, so the agent still learns what happened.
+/// `sent` is the tool's name as the model sent it. Posted with
+/// [`LATE_DELIVERY`]: by the dispatcher for a call it stopped waiting for, and
+/// by a plugin that ended a call itself before its result came.
+pub fn late_result(sent: &str, result: &ToolResult) -> Message {
+    Message::system(cut(
+        &format!(
+            "A `{sent}` call that ended before its result came has since finished. Its result:\n{}",
+            joined(&result.content)
+        ),
+        NOTICE_CAP,
+    ))
 }
 
 /// What a caught panic said, when it said it as text.

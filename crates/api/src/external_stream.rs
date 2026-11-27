@@ -335,30 +335,17 @@ impl ExternalStreams {
         }
     }
 
-    /// Publishes the agent's call of one of the app's tools in `session` of
-    /// `project`, for the app's streams: its project streams, and the
+    /// Publishes the agent's call of one of the app's tools in the session
+    /// `lineage` places, for the app's streams: its project streams, and the
     /// session streams of the session it is, or is under. Answers whether
-    /// any stream took it; `false` also when the session is not in the
-    /// project.
+    /// any stream took it.
     ///
     /// This only tells the app. Waiting for its answer is the caller's.
-    pub async fn publish_tool_call(
-        &self,
-        project: Uuid,
-        session: Uuid,
-        call: ToolCall,
-    ) -> ApiResult<bool> {
-        let Some(sender) = self.sender_of(project) else {
-            return Ok(false);
-        };
-        let lineage = {
-            let mut conn = self.db.get().await?;
-            lineage_of(&mut conn, session, Some(project)).await?
-        };
-        let Some(lineage) = lineage else {
-            return Ok(false);
-        };
-        Ok(publish_call(&sender, &lineage, call))
+    pub fn publish_tool_call(&self, lineage: &Lineage, call: ToolCall) -> bool {
+        match self.sender_of(lineage.project) {
+            Some(sender) => publish_call(&sender, lineage, call),
+            None => false,
+        }
     }
 
     fn sender_of(&self, project: Uuid) -> Option<broadcast::Sender<Tagged>> {
@@ -462,6 +449,29 @@ fn events(
             }
         }
     }
+}
+
+/// A project's stream as [`ExternalStreams::open`] makes it, without the
+/// runs under way it would join or a token to keep alive, for tests of what
+/// is published into it.
+#[cfg(test)]
+pub(crate) fn test_stream(
+    streams: &Arc<ExternalStreams>,
+    project: Uuid,
+    scope: Scope,
+) -> impl Stream<Item = Event> + Send + use<> {
+    struct Forever;
+    #[async_trait::async_trait]
+    impl Liveness for Forever {
+        fn next_check(&self) -> Instant {
+            Instant::now() + Duration::from_secs(24 * 60 * 60)
+        }
+        async fn check(&mut self) -> Option<EndReason> {
+            None
+        }
+    }
+    let (receiver, watch) = streams.watch(project, scope);
+    events(receiver, watch, scope, Forever)
 }
 
 fn sse_event(event: Event) -> sse::Event {
@@ -787,7 +797,7 @@ mod tests {
             name: "lookup".into(),
             input: Value::Null,
         };
-        assert!(!hub.publish_tool_call(project, child, call).await.unwrap());
+        assert!(!hub.publish_tool_call(&lineage, call));
     }
 
     #[tokio::test]

@@ -13,9 +13,8 @@
 //! change underneath it.
 //!
 //! Calling the tools (the `tool_call` event and the result that answers it)
-//! is not here. Until it is written the plugin registry has no type to hand
-//! `integration:<client_id>`, so a run start finds the binding unregistered
-//! and degrades it, which exposes no tools to the model.
+//! is [`crate::remote_tools`], the plugin every integration binding resolves
+//! to.
 
 use axum::http::StatusCode;
 use diesel::OptionalExtension;
@@ -35,16 +34,35 @@ pub const TOOLSET_MAX_TOOLS: usize = 64;
 /// Bytes of the toolset, serialized.
 pub const TOOLSET_MAX_BYTES: usize = 64 * 1024;
 /// Seconds a call may wait for the app's result when the tool names no
-/// timeout of its own. Read where calls are dispatched.
-#[allow(dead_code)]
+/// timeout of its own, unless the operator sets another.
 pub const TOOL_TIMEOUT_DEFAULT: u64 = 60;
-/// The longest timeout, in seconds, a tool may ask for.
+/// The longest timeout, in seconds, a tool may ask for, unless the operator
+/// sets another.
 pub const TOOL_TIMEOUT_MAX: u64 = 10 * 60;
 
-/// What the model sees in front of an integration's tool names, which is what
-/// their length is checked against. Real prefixes are chosen where calls are
-/// dispatched; this keeps names short enough for any of them to fit.
-const NAME_PREFIX: &str = "integration";
+/// How long calls of an app's tools may wait for the app, in seconds:
+/// `default` for a tool that names no timeout, and at most `max`. The
+/// operator's (`FABER_TOOL_TIMEOUT_DEFAULT_SECS`,
+/// `FABER_TOOL_TIMEOUT_MAX_SECS`), or [`TOOL_TIMEOUT_DEFAULT`] and
+/// [`TOOL_TIMEOUT_MAX`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolTimeouts {
+    pub default: u64,
+    pub max: u64,
+}
+
+impl Default for ToolTimeouts {
+    fn default() -> Self {
+        ToolTimeouts {
+            default: TOOL_TIMEOUT_DEFAULT,
+            max: TOOL_TIMEOUT_MAX,
+        }
+    }
+}
+
+/// What the model sees in front of an integration's tool names
+/// (`integration__<name>`), which is what their length is checked against.
+const NAME_PREFIX: &str = crate::remote_tools::ID;
 
 /// One tool of an app's toolset: the same fields a plugin manifest declares,
 /// plus how long a call may wait for the app.
@@ -54,19 +72,22 @@ pub struct IntegrationTool {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
-    /// Seconds. [`TOOL_TIMEOUT_DEFAULT`] when absent, at most
-    /// [`TOOL_TIMEOUT_MAX`].
+    /// Seconds. The default of [`ToolTimeouts`] when absent, at most its
+    /// max.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 }
 
 impl IntegrationTool {
-    #[allow(dead_code)]
-    pub fn timeout_secs(&self) -> u64 {
-        self.timeout.unwrap_or(TOOL_TIMEOUT_DEFAULT)
+    /// How long a call of this tool waits. A stored timeout over a max the
+    /// operator lowered since is held to the new max.
+    pub fn timeout_secs(&self, timeouts: ToolTimeouts) -> u64 {
+        self.timeout
+            .unwrap_or(timeouts.default)
+            .clamp(1, timeouts.max.max(1))
     }
 
-    fn definition(&self) -> ToolDefinition {
+    pub fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name.clone(),
             description: self.description.clone(),
@@ -91,11 +112,11 @@ fn builtin_names() -> Vec<String> {
 
 /// Every reason `tools` cannot be a toolset, as `{ field, message }` entries.
 /// Empty when it can.
-pub fn check(tools: &[IntegrationTool]) -> Vec<Value> {
-    check_against(tools, &builtin_names())
+pub fn check(tools: &[IntegrationTool], timeouts: ToolTimeouts) -> Vec<Value> {
+    check_against(tools, &builtin_names(), timeouts.max)
 }
 
-fn check_against(tools: &[IntegrationTool], builtin: &[String]) -> Vec<Value> {
+fn check_against(tools: &[IntegrationTool], builtin: &[String], max_timeout: u64) -> Vec<Value> {
     let problem = |field: String, message: String| json!({ "field": field, "message": message });
     let mut found = Vec::new();
 
@@ -131,11 +152,11 @@ fn check_against(tools: &[IntegrationTool], builtin: &[String]) -> Vec<Value> {
             ));
         }
         if let Some(timeout) = tool.timeout
-            && !(1..=TOOL_TIMEOUT_MAX).contains(&timeout)
+            && !(1..=max_timeout).contains(&timeout)
         {
             found.push(problem(
                 format!("tools[{index}].timeout"),
-                format!("is {timeout} seconds; it must be from 1 to {TOOL_TIMEOUT_MAX}"),
+                format!("is {timeout} seconds; it must be from 1 to {max_timeout}"),
             ));
         }
     }
@@ -193,12 +214,13 @@ pub async fn replace_tools(
     client_id: &str,
     project: Uuid,
     tools: &[IntegrationTool],
+    timeouts: ToolTimeouts,
 ) -> ApiResult<Replaced> {
     let live = managed::live(conn, owner, client_id).await?;
     if live.is_none_or(|found| found.id != project) {
         return Err(AppError::NotFound);
     }
-    let problems = check(tools);
+    let problems = check(tools, timeouts);
     if !problems.is_empty() {
         return Err(refusal(problems));
     }
@@ -257,6 +279,11 @@ mod tests {
     use super::*;
     use crate::managed::tests::{forget, pool, user};
 
+    /// The checks with the timeouts an operator who set none has.
+    fn check(tools: &[IntegrationTool]) -> Vec<Value> {
+        super::check(tools, ToolTimeouts::default())
+    }
+
     fn tool(name: &str) -> IntegrationTool {
         IntegrationTool {
             name: name.to_owned(),
@@ -306,8 +333,19 @@ mod tests {
         let mut ok = tool("a");
         ok.timeout = Some(TOOL_TIMEOUT_MAX);
         assert!(check(&[ok.clone()]).is_empty());
-        assert_eq!(ok.timeout_secs(), TOOL_TIMEOUT_MAX);
-        assert_eq!(tool("a").timeout_secs(), TOOL_TIMEOUT_DEFAULT);
+        assert_eq!(ok.timeout_secs(ToolTimeouts::default()), TOOL_TIMEOUT_MAX);
+        assert_eq!(
+            tool("a").timeout_secs(ToolTimeouts::default()),
+            TOOL_TIMEOUT_DEFAULT
+        );
+        // An operator's lower max holds a stored timeout to it.
+        let lower = ToolTimeouts {
+            default: 5,
+            max: 30,
+        };
+        assert_eq!(ok.timeout_secs(lower), 30);
+        assert_eq!(tool("a").timeout_secs(lower), 5);
+        assert!(!super::check(&[ok.clone()], lower).is_empty());
 
         let mut long = tool("a");
         long.timeout = Some(TOOL_TIMEOUT_MAX + 1);
@@ -403,9 +441,16 @@ mod tests {
 
         let mut slow = tool("lookup");
         slow.timeout = Some(120);
-        let first = replace_tools(&mut conn, owner, &client, project.id, &[slow.clone()])
-            .await
-            .unwrap();
+        let first = replace_tools(
+            &mut conn,
+            owner,
+            &client,
+            project.id,
+            &[slow.clone()],
+            ToolTimeouts::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             first,
             Replaced {
@@ -421,9 +466,16 @@ mod tests {
         );
 
         // The same toolset again moves nothing.
-        let same = replace_tools(&mut conn, owner, &client, project.id, &[slow])
-            .await
-            .unwrap();
+        let same = replace_tools(
+            &mut conn,
+            owner,
+            &client,
+            project.id,
+            &[slow],
+            ToolTimeouts::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             same,
             Replaced {
@@ -433,9 +485,16 @@ mod tests {
         );
 
         // A different one replaces, not merges.
-        let next = replace_tools(&mut conn, owner, &client, project.id, &[tool("other")])
-            .await
-            .unwrap();
+        let next = replace_tools(
+            &mut conn,
+            owner,
+            &client,
+            project.id,
+            &[tool("other")],
+            ToolTimeouts::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(next.version, "1.0.2");
         let (_, config) = version_and_config(&mut conn, project.id).await;
         assert_eq!(config.as_array().unwrap().len(), 1);
@@ -455,9 +514,16 @@ mod tests {
             .await
             .unwrap();
 
-        let error = replace_tools(&mut conn, owner, &client, project.id, &[tool("exec")])
-            .await
-            .unwrap_err();
+        let error = replace_tools(
+            &mut conn,
+            owner,
+            &client,
+            project.id,
+            &[tool("exec")],
+            ToolTimeouts::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&error, AppError::Coded { status, code: "tools-invalid", .. } if *status == StatusCode::UNPROCESSABLE_ENTITY),
             "{error:?}"
@@ -496,9 +562,16 @@ mod tests {
             (alice, &other_client, alices.id),
             (alice, &client, Uuid::now_v7()),
         ] {
-            let error = replace_tools(&mut conn, owner, client, project, &[tool("a")])
-                .await
-                .unwrap_err();
+            let error = replace_tools(
+                &mut conn,
+                owner,
+                client,
+                project,
+                &[tool("a")],
+                ToolTimeouts::default(),
+            )
+            .await
+            .unwrap_err();
             assert!(matches!(error, AppError::NotFound), "{error:?}");
         }
         for project in [alices.id, bobs.id, alices_other.id] {
@@ -514,9 +587,16 @@ mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
-        let error = replace_tools(&mut conn, alice, &client, alices.id, &[tool("a")])
-            .await
-            .unwrap_err();
+        let error = replace_tools(
+            &mut conn,
+            alice,
+            &client,
+            alices.id,
+            &[tool("a")],
+            ToolTimeouts::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, AppError::NotFound), "{error:?}");
 
         forget(&mut conn, &[alice, bob]).await;

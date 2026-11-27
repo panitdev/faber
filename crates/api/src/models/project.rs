@@ -90,6 +90,34 @@ impl ProjectBinding {
     }
 }
 
+/// The bindings the run of a session takes, from the project's `rows`:
+/// those [`narrowed`] by the binding that opened the session, or opened the
+/// session that spawned it (`opener`), then those the session's agent
+/// definition names (`agent_plugins`), when it names any. `spawned` is
+/// whether an agent spawned the session.
+///
+/// A spawned agent works for its parent, not for the channel that opened
+/// it: a daemon binding would see all it does, and is there to speak in that
+/// channel, which only the parent does, so the opener is left out. An app's
+/// integration binding is not a channel but the app's tools, which a
+/// spawned agent keeps as it keeps any other plugin.
+pub fn run_bindings(
+    rows: Vec<ProjectBinding>,
+    opener: Option<&str>,
+    spawned: bool,
+    agent_plugins: Option<&[String]>,
+) -> Vec<ProjectBinding> {
+    narrowed(rows, opener)
+        .into_iter()
+        .filter(|row| {
+            !spawned
+                || opener != Some(row.plugin_type.as_str())
+                || crate::managed::is_integration_type(&row.plugin_type)
+        })
+        .filter(|row| agent_plugins.is_none_or(|allowed| allowed.contains(&row.plugin_type)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +161,48 @@ mod tests {
         // An empty list leaves the binding alone with its own tools.
         let alone = vec![row("environments", None), row("discord", Some(&[]))];
         assert_eq!(types(narrowed(alone, Some("discord"))), ["discord"]);
+    }
+
+    #[test]
+    fn a_spawned_agent_keeps_the_app_s_tools_but_not_a_daemon_s_channel() {
+        let app = crate::managed::integration_type("app-1");
+        let rows = || vec![row("web", None), row(&app, Some(&["web"]))];
+        // The session the app opened, and an agent it spawned.
+        assert_eq!(
+            types(run_bindings(rows(), Some(&app), false, None)),
+            ["web", app.as_str()]
+        );
+        assert_eq!(
+            types(run_bindings(rows(), Some(&app), true, None)),
+            ["web", app.as_str()]
+        );
+        // Narrowed by the agent's definition like any plugin.
+        let only_app = [app.clone()];
+        assert_eq!(
+            types(run_bindings(rows(), Some(&app), true, Some(&only_app))),
+            [app.as_str()]
+        );
+        let only_web = ["web".to_owned()];
+        assert_eq!(
+            types(run_bindings(rows(), Some(&app), true, Some(&only_web))),
+            ["web"]
+        );
+        // And by what the app's binding allows its sessions.
+        let alone = vec![row("web", None), row(&app, Some(&[]))];
+        assert_eq!(
+            types(run_bindings(alone, Some(&app), true, None)),
+            [app.as_str()]
+        );
+
+        // A daemon's channel stays with the session it opened.
+        let daemon = || vec![row("web", None), row("discord", None)];
+        assert_eq!(
+            types(run_bindings(daemon(), Some("discord"), true, None)),
+            ["web"]
+        );
+        assert_eq!(
+            types(run_bindings(daemon(), Some("discord"), false, None)).len(),
+            2
+        );
     }
 }

@@ -39,6 +39,7 @@ mod models;
 mod plugins;
 #[allow(dead_code)]
 mod presentation;
+mod remote_tools;
 mod resolve;
 mod retire;
 mod routes;
@@ -163,6 +164,8 @@ async fn main() {
         db.clone(),
         config.agent_limits,
     ));
+    let runs: run::RunRegistry = Default::default();
+    let external_streams = external_stream::ExternalStreams::new(db.clone(), runs.clone());
     let plugins = Arc::new(plugins::Plugins::new(
         db.clone(),
         Arc::clone(&agents),
@@ -171,6 +174,8 @@ async fn main() {
         config.binding_ceilings,
         Arc::clone(&inbox),
         search.clone(),
+        Arc::clone(&external_streams),
+        config.external.tool_timeouts,
     ));
     tracing::info!("recovering scratch and plugin state");
     match tokio::time::timeout(RECOVERY_BUDGET, plugins.recover()).await {
@@ -182,8 +187,6 @@ async fn main() {
     }
     plugins.spawn_reaper();
 
-    let runs: run::RunRegistry = Default::default();
-    let external_streams = external_stream::ExternalStreams::new(db.clone(), runs.clone());
     let state = AppState {
         db,
         config: config.clone(),

@@ -49,6 +49,8 @@ pub struct Plugins {
     pub daemons: Arc<daemon::supervisor::Supervisor>,
     /// Tells bindings with the `events` capability their sessions' events.
     pub events: Arc<events::Listeners>,
+    /// The apps' tools, and the calls of them waiting for an app's result.
+    pub integration: Arc<crate::remote_tools::Integration>,
     /// The host side of `faber:environments/mounts`, for a built-in that
     /// imports it: such a plugin takes it at construction and names
     /// [`environments::MOUNTS`] among its imports.
@@ -66,6 +68,8 @@ impl Plugins {
         ceilings: daemon::sessions::Ceilings,
         inbox: Arc<crate::inbox::Inbox>,
         search: Option<Arc<dyn search::SearchEngine>>,
+        streams: Arc<crate::external_stream::ExternalStreams>,
+        tool_timeouts: crate::integration::ToolTimeouts,
     ) -> Self {
         Plugins::with_scratch(
             db,
@@ -75,6 +79,8 @@ impl Plugins {
             ceilings,
             inbox,
             search,
+            streams,
+            tool_timeouts,
         )
     }
 
@@ -86,6 +92,8 @@ impl Plugins {
         ceilings: daemon::sessions::Ceilings,
         inbox: Arc<crate::inbox::Inbox>,
         search: Option<Arc<dyn search::SearchEngine>>,
+        streams: Arc<crate::external_stream::ExternalStreams>,
+        tool_timeouts: crate::integration::ToolTimeouts,
     ) -> Self {
         let places = Arc::new(environments::places::Places::new(
             db.clone(),
@@ -139,6 +147,16 @@ impl Plugins {
             )
             .expect("the discord plugin's manifest is valid");
 
+        // Every app's binding in its managed project, whatever app it is.
+        let integration = Arc::new(crate::remote_tools::Integration::new(
+            streams,
+            Arc::new(crate::remote_tools::InDb(db.clone())),
+            tool_timeouts,
+        ));
+        registry
+            .register_family(Arc::clone(&integration) as Arc<dyn plugin::Plugin>)
+            .expect("the integration plugin's manifest is valid");
+
         let registry = Arc::new(registry);
         let daemons = Arc::new(daemon::supervisor::Supervisor::new(
             Arc::clone(&registry),
@@ -157,6 +175,7 @@ impl Plugins {
             daemon_sessions,
             daemons,
             events: events::Listeners::new(db.clone(), events::Limits::default()),
+            integration,
             db,
             mounts_host,
         }
@@ -396,6 +415,8 @@ mod tests {
             daemon::sessions::Ceilings::default(),
             Arc::new(crate::inbox::Inbox::new(db.clone())),
             None,
+            crate::external_stream::ExternalStreams::new(db.clone(), Default::default()),
+            Default::default(),
         );
         plugins.recover().await;
         assert_eq!(
