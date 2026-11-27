@@ -78,6 +78,77 @@ pub struct Config {
     pub binding_ceilings: crate::plugins::daemon::sessions::Ceilings,
     /// The ceilings on every project's spawned agents. Read here, once.
     pub agent_limits: crate::agent_limits::Ceilings,
+    /// Where `/external/v1` takes its OAuth access tokens from. Read here, once.
+    pub external: ExternalSettings,
+}
+
+/// The external API's settings. `/external/*` is mounted only when both the
+/// issuer and the resource URI are set, so a deployment that has not
+/// registered Faber's resource in Surge serves no external routes at all.
+#[derive(Clone, Debug)]
+pub struct ExternalSettings {
+    /// `FABER_OAUTH_ISSUER`: Surge's issuer. A token's `iss` must equal it,
+    /// and the signing keys and introspection endpoint are discovered from its
+    /// authorization server metadata.
+    pub issuer: Option<String>,
+    /// `FABER_EXTERNAL_RESOURCE_URI`: Faber's resource as registered in Surge,
+    /// `https://<faber>/external`. Tokens carry it as `aud`. It names no API
+    /// version, so a later `v2` does not make every user reconnect.
+    pub resource_uri: Option<String>,
+    /// `FABER_INTROSPECT_TTL_SECS`: how long an `active` introspection answer
+    /// is trusted before the token is introspected again.
+    pub introspect_ttl: Duration,
+    /// `FABER_OAUTH_JWKS_CACHE_SECS`: how long Surge's signing keys are cached.
+    pub jwks_cache_ttl: Duration,
+}
+
+impl ExternalSettings {
+    pub fn from_env() -> Self {
+        ExternalSettings::from_vars(|name| env::var(name).ok())
+            .unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    /// The settings from whatever `var` answers for each variable name.
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let set = |name: &str| {
+            var(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let resource_uri = set("FABER_EXTERNAL_RESOURCE_URI");
+        if let Some(uri) = &resource_uri {
+            check_external_resource_uri(uri)?;
+        }
+        Ok(ExternalSettings {
+            issuer: set("FABER_OAUTH_ISSUER"),
+            resource_uri,
+            introspect_ttl: Duration::from_secs(parse_var(
+                "FABER_INTROSPECT_TTL_SECS",
+                var("FABER_INTROSPECT_TTL_SECS"),
+                60,
+            )?),
+            jwks_cache_ttl: Duration::from_secs(parse_var(
+                "FABER_OAUTH_JWKS_CACHE_SECS",
+                var("FABER_OAUTH_JWKS_CACHE_SECS"),
+                300,
+            )?),
+        })
+    }
+}
+
+/// The resource URI's path is where its metadata lives
+/// (`/.well-known/oauth-protected-resource` plus the path), and the routes
+/// are served under it. Anything but `/external` would publish metadata, and
+/// promise routes, at paths this server does not serve.
+fn check_external_resource_uri(uri: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(uri)
+        .map_err(|error| format!("FABER_EXTERNAL_RESOURCE_URI cannot be `{uri}`: {error}"))?;
+    if parsed.path().trim_end_matches('/') != "/external" {
+        return Err(format!(
+            "FABER_EXTERNAL_RESOURCE_URI must name this server's `/external` path, not `{uri}`"
+        ));
+    }
+    Ok(())
 }
 
 /// The operator's scratch settings. Scratch is unavailable unless both
@@ -212,6 +283,7 @@ impl Config {
             plugin_storage: crate::plugins::daemon::storage::Limits::from_env(),
             binding_ceilings: crate::plugins::daemon::sessions::Ceilings::from_env(),
             agent_limits: crate::agent_limits::Ceilings::from_env(),
+            external: ExternalSettings::from_env(),
         }
     }
 }
@@ -265,6 +337,57 @@ mod tests {
             "{refused}"
         );
         assert!(parse_var("SEARCH_PUBLIC_NETWORK", Some("yes".into()), false).is_err());
+    }
+
+    fn external(vars: &[(&str, &str)]) -> Result<ExternalSettings, String> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        ExternalSettings::from_vars(|name| vars.get(name).cloned())
+    }
+
+    #[test]
+    fn external_settings_default_to_unmounted_with_a_minute_of_introspection() {
+        let read = external(&[("FABER_OAUTH_ISSUER", "  ")]).unwrap();
+        assert_eq!(read.issuer, None);
+        assert_eq!(read.resource_uri, None);
+        assert_eq!(read.introspect_ttl, Duration::from_secs(60));
+
+        let read = external(&[
+            ("FABER_OAUTH_ISSUER", " https://auth.example "),
+            (
+                "FABER_EXTERNAL_RESOURCE_URI",
+                "https://faber.example/external",
+            ),
+            ("FABER_INTROSPECT_TTL_SECS", "5"),
+        ])
+        .unwrap();
+        assert_eq!(read.issuer.as_deref(), Some("https://auth.example"));
+        assert_eq!(
+            read.resource_uri.as_deref(),
+            Some("https://faber.example/external")
+        );
+        assert_eq!(read.introspect_ttl, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_external_resource_uri_off_the_external_path_is_refused() {
+        assert!(
+            external(&[("FABER_EXTERNAL_RESOURCE_URI", "https://f.example/external/")]).is_ok()
+        );
+        for bad in [
+            "https://f.example/external/v1",
+            "https://f.example/",
+            "https://f.example/mcp",
+            "not a url",
+        ] {
+            assert!(
+                external(&[("FABER_EXTERNAL_RESOURCE_URI", bad)]).is_err(),
+                "{bad} was accepted"
+            );
+        }
+        assert!(external(&[("FABER_INTROSPECT_TTL_SECS", "a minute")]).is_err());
     }
 
     fn settings(vars: &[(&str, &str)]) -> ScratchSettings {

@@ -1,0 +1,691 @@
+//! The external API: `/external/v1/*`, where a third-party app acts for a
+//! Faber user with an OAuth access token Surge issued for Faber's resource.
+//!
+//! Faber is only a resource server here. `surge::resource` verifies each
+//! token offline (signature against Surge's JWKS, `typ: at+jwt`, `iss`, `aud`
+//! equal to the resource URI, `exp`, and the route's scopes) and serves the
+//! protected resource metadata its `WWW-Authenticate` challenge points at.
+//! On top of that, Faber introspects each token at most once per
+//! `introspect_ttl`, because an offline check cannot see a user disconnecting
+//! the app, and Faber owns the resource, so Surge answers it.
+//!
+//! Only an `Authorization: Bearer` access token gets in. Surge session
+//! tokens, and the `surge_session` cookie, belong to `/api/*`: the guard
+//! never reads cookies, and a session token is not a JWT, so it fails
+//! verification like any other malformed token.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    Extension, Json, Router,
+    extract::FromRequestParts,
+    http::{HeaderMap, StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
+};
+use moka::future::Cache;
+use serde::Deserialize;
+use serde_json::json;
+use surge::resource::{
+    AccessToken, ResourceClaims, ResourceServer, ResourceServerConfig, ScopeGuard, require_scope,
+};
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+use crate::{auth::SurgeIdentity, config::ExternalSettings, models::user::User, state::AppState};
+
+/// Everything on an app's managed project for this user.
+pub const PROJECTS_USE: &str = "projects:use";
+/// Runs that spend the user's models and credentials. Routes that start a run
+/// check it themselves, so that they can say which scope is missing.
+#[allow(dead_code)]
+pub const MODELS_USE: &str = "models:use";
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// How long one introspection call may take.
+const INTROSPECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many introspection answers are remembered at once.
+const INTROSPECT_CACHE_ENTRIES: u64 = 100_000;
+
+/// The resource server and its introspection client. Built once at boot.
+pub struct ExternalApi {
+    server: Arc<ResourceServer>,
+    issuer: String,
+    /// Surge service token with the `introspect` grant.
+    service_token: secrecy::SecretString,
+    http: reqwest::Client,
+    /// Read from the issuer's metadata on first use rather than assumed, so
+    /// Surge can move it.
+    introspection_endpoint: OnceCell<String>,
+    /// Tokens, by `jti`, that introspection recently answered as active. Only
+    /// active answers are kept: an inactive token is refused, and never
+    /// becomes active again.
+    active: Cache<String, ()>,
+}
+
+/// Why an external API could not be built from the configuration.
+#[derive(Debug)]
+pub struct Unconfigured(String);
+
+impl std::fmt::Display for Unconfigured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl ExternalApi {
+    /// `None` when the issuer or the resource URI is unset: the deployment
+    /// serves no external API. An error when the rest cannot work, so that a
+    /// half-configured deployment fails at boot rather than on every request.
+    pub fn from_settings(
+        settings: &ExternalSettings,
+        service_token: Option<&str>,
+    ) -> Result<Option<Arc<Self>>, Unconfigured> {
+        let (Some(issuer), Some(resource_uri)) = (&settings.issuer, &settings.resource_uri) else {
+            return Ok(None);
+        };
+        // Introspection is how a disconnect reaches Faber before the token
+        // expires. Without the service token Faber could not ask, and would
+        // trust every unexpired token, so it refuses to serve instead.
+        let service_token = service_token
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(|| {
+                Unconfigured(
+                    "the external API needs SURGE_SERVICE_TOKEN, with the `introspect` grant"
+                        .to_owned(),
+                )
+            })?;
+        let server = ResourceServer::new(ResourceServerConfig {
+            issuer: issuer.clone(),
+            resource_uri: resource_uri.clone(),
+            required_scopes: vec![PROJECTS_USE.to_owned()],
+            jwks_cache_ttl: settings.jwks_cache_ttl,
+        })
+        .map_err(|error| Unconfigured(error.to_string()))?;
+        let http = reqwest::Client::builder()
+            .timeout(INTROSPECT_TIMEOUT)
+            .build()
+            .map_err(|error| Unconfigured(error.to_string()))?;
+        Ok(Some(Arc::new(ExternalApi {
+            server,
+            issuer: issuer.trim_end_matches('/').to_owned(),
+            service_token: secrecy::SecretString::from(service_token.to_owned()),
+            http,
+            introspection_endpoint: OnceCell::new(),
+            active: Cache::builder()
+                .max_capacity(INTROSPECT_CACHE_ENTRIES)
+                .time_to_live(settings.introspect_ttl)
+                .build(),
+        })))
+    }
+
+    /// Refuses `token` unless Surge has answered it as active within the
+    /// introspection TTL, asking again when it has not.
+    pub async fn ensure_active(
+        &self,
+        token: &str,
+        claims: &ResourceClaims,
+    ) -> Result<(), Response> {
+        if self.active.contains_key(&claims.jti) {
+            return Ok(());
+        }
+        self.ensure_active_now(token, claims).await
+    }
+
+    /// Refuses `token` unless Surge answers it as active now. For the moments
+    /// that must not act on a stale answer, such as creating a project or
+    /// opening a session.
+    pub async fn ensure_active_now(
+        &self,
+        token: &str,
+        claims: &ResourceClaims,
+    ) -> Result<(), Response> {
+        let active = self.introspect(token).await.map_err(|error| {
+            tracing::warn!(%error, "token introspection failed");
+            unavailable()
+        })?;
+        if !active {
+            self.active.invalidate(&claims.jti).await;
+            return Err(self.unauthorized("the access token is no longer active"));
+        }
+        self.active.insert(claims.jti.clone(), ()).await;
+        Ok(())
+    }
+
+    async fn introspect(&self, token: &str) -> Result<bool, BoxError> {
+        use secrecy::ExposeSecret as _;
+
+        #[derive(Deserialize)]
+        struct Answer {
+            active: bool,
+        }
+
+        let endpoint = self.introspection_endpoint().await?;
+        let answer: Answer = self
+            .http
+            .post(endpoint)
+            .bearer_auth(self.service_token.expose_secret())
+            .form(&[("token", token)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(answer.active)
+    }
+
+    async fn introspection_endpoint(&self) -> Result<&str, BoxError> {
+        self.introspection_endpoint
+            .get_or_try_init(|| async {
+                let metadata: serde_json::Value = self
+                    .http
+                    .get(format!(
+                        "{}/.well-known/oauth-authorization-server",
+                        self.issuer
+                    ))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                metadata
+                    .get("introspection_endpoint")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        BoxError::from(
+                            "authorization server metadata has no introspection_endpoint",
+                        )
+                    })
+            })
+            .await
+            .map(String::as_str)
+    }
+
+    /// A 401 carrying the challenge that points at this resource's metadata.
+    fn unauthorized(&self, description: &str) -> Response {
+        let mut response = (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid_token", "error_description": description })),
+        )
+            .into_response();
+        if let Ok(value) = self
+            .server
+            .challenge_with_scope(Some(("invalid_token", description)), &[PROJECTS_USE])
+            .parse()
+        {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, value);
+        }
+        response
+    }
+}
+
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": "temporarily_unavailable" })),
+    )
+        .into_response()
+}
+
+/// A route reached without the external router's layers in front of it. A
+/// wiring mistake in Faber, not the caller's.
+fn misconfigured() -> Response {
+    tracing::error!("an external API extractor ran on a route outside the external router");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "misconfigured_resource_server" })),
+    )
+        .into_response()
+}
+
+/// The routes under `/external/v1`. Every one of them is behind the guard.
+pub fn v1_routes() -> Router<AppState> {
+    Router::new()
+}
+
+/// `v1` mounted at `/external/v1` behind the token guard, which requires
+/// `projects:use` on every route, plus the protected resource metadata at
+/// `/.well-known/oauth-protected-resource/external`, which must answer
+/// without a token because it is how an app finds where to get one.
+pub fn router<S>(api: &Arc<ExternalApi>, v1: Router<S>, state: S) -> Router
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let guarded = v1
+        .layer(axum::middleware::from_fn_with_state(
+            ScopeGuard::new(&api.server, Vec::<String>::new()),
+            require_scope,
+        ))
+        .layer(Extension(Arc::clone(api)));
+    Router::new()
+        .nest("/external/v1", guarded)
+        .with_state(state)
+        .merge(api.server.router())
+}
+
+/// A verified access token that introspection still answers as active.
+pub struct ExternalToken {
+    pub claims: ResourceClaims,
+    /// The raw token, for introspecting it again.
+    token: String,
+    api: Arc<ExternalApi>,
+}
+
+impl ExternalToken {
+    /// Introspects the token again, ignoring any cached answer.
+    #[allow(dead_code)]
+    pub async fn ensure_active_now(&self) -> Result<(), Response> {
+        self.api.ensure_active_now(&self.token, &self.claims).await
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ExternalToken {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let AccessToken(claims) = AccessToken::from_request_parts(parts, state).await?;
+        let Some(api) = parts.extensions.get::<Arc<ExternalApi>>().cloned() else {
+            return Err(misconfigured());
+        };
+        // The guard admitted this request on this header, so it is there.
+        let Some(token) = bearer(&parts.headers) else {
+            return Err(misconfigured());
+        };
+        let token = token.to_owned();
+        api.ensure_active(&token, &claims).await?;
+        Ok(ExternalToken { claims, token, api })
+    }
+}
+
+/// The user an external request acts for, with the token it came with.
+#[allow(dead_code)]
+pub struct ExternalCaller {
+    pub token: ExternalToken,
+    pub user: User,
+}
+
+impl FromRequestParts<AppState> for ExternalCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = ExternalToken::from_request_parts(parts, state).await?;
+        let identity_id: Uuid = token.claims.sub.parse().map_err(|_| {
+            token
+                .api
+                .unauthorized("the access token's subject is not an identity")
+        })?;
+        // The same lookup the UI's sessions use, so a user who never opened
+        // Faber's UI is provisioned here exactly as on their first login.
+        let user = SurgeIdentity { identity_id }
+            .resolve_user(state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        tracing::Span::current().record("user_id", tracing::field::display(user.id));
+        Ok(ExternalCaller { token, user })
+    }
+}
+
+/// The credentials of an `Authorization: Bearer` header, the scheme matched
+/// case-insensitively as the guard matches it.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    Some(token.trim()).filter(|token| !token.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use axum::{body::Body, http::Request, routing::get};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    /// A P-256 key made for these tests only, and the coordinates of its
+    /// public half as the fake authorization server publishes them.
+    const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+bbc9bhsoJtAB9T3
+mnWF3n2OBYcfZEI72lLYaD+A7DqhRANCAAQwy+Sg7W/W4hGKPdglCxHlpgrCxh0S
+g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
+-----END PRIVATE KEY-----
+";
+    const TEST_X: &str = "MMvkoO1v1uIRij3YJQsR5aYKwsYdEoNbrbk4qWFgbcs";
+    const TEST_Y: &str = "-r8Ddpa7aTBjPabXpjNoSMmG12NC_Gj4qdJ4bpoLY0A";
+    const KID: &str = "test-key";
+    const RESOURCE: &str = "https://faber.example/external";
+    const SERVICE_TOKEN: &str = "svc_test";
+
+    /// A stand-in for Surge: metadata, JWKS, and an introspection endpoint
+    /// whose answer the test controls and whose calls it counts.
+    struct FakeSurge {
+        issuer: String,
+        introspections: Arc<AtomicUsize>,
+        active: Arc<AtomicBool>,
+    }
+
+    async fn fake_surge() -> FakeSurge {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let introspections = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicBool::new(true));
+        let metadata = json!({
+            "issuer": issuer,
+            "jwks_uri": format!("{issuer}/oauth2/jwks.json"),
+            "introspection_endpoint": format!("{issuer}/oauth2/introspect"),
+        });
+        let (count, answer) = (Arc::clone(&introspections), Arc::clone(&active));
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || async move { Json(metadata) }),
+            )
+            .route(
+                "/oauth2/jwks.json",
+                get(|| async {
+                    Json(json!({ "keys": [{
+                        "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig",
+                        "kid": KID, "x": TEST_X, "y": TEST_Y,
+                    }] }))
+                }),
+            )
+            .route(
+                "/oauth2/introspect",
+                axum::routing::post(move |headers: HeaderMap, body: String| async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let authorized = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        == Some(&format!("Bearer {SERVICE_TOKEN}"));
+                    assert!(authorized, "introspection must send the service token");
+                    assert!(body.starts_with("token="), "{body}");
+                    Json(json!({ "active": answer.load(Ordering::SeqCst) }))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        FakeSurge {
+            issuer,
+            introspections,
+            active,
+        }
+    }
+
+    fn api(issuer: &str) -> Arc<ExternalApi> {
+        ExternalApi::from_settings(
+            &ExternalSettings {
+                issuer: Some(issuer.to_owned()),
+                resource_uri: Some(RESOURCE.to_owned()),
+                introspect_ttl: Duration::from_secs(60),
+                jwks_cache_ttl: Duration::from_secs(60),
+            },
+            Some(SERVICE_TOKEN),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// The external router with one route that echoes what the extractor saw.
+    fn app(api: &Arc<ExternalApi>) -> Router {
+        let v1 = Router::new().route(
+            "/probe",
+            get(|token: ExternalToken| async move {
+                Json(json!({ "sub": token.claims.sub, "client_id": token.claims.client_id }))
+            }),
+        );
+        router(api, v1, ())
+    }
+
+    fn mint(issuer: &str, aud: &str, scope: &str, jti: &str) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let mut header = Header::new(Algorithm::ES256);
+        header.typ = Some("at+jwt".to_owned());
+        header.kid = Some(KID.to_owned());
+        let claims = json!({
+            "iss": issuer, "sub": "00000000-0000-0000-0000-000000000001", "aud": aud,
+            "client_id": "app_client", "scope": scope, "sid": "s", "jti": jti,
+            "iat": now, "exp": now + 600,
+        });
+        let key = {
+            use base64::Engine as _;
+            let body: String = TEST_KEY
+                .lines()
+                .filter(|line| !line.starts_with("-----"))
+                .collect();
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap();
+            EncodingKey::from_ec_der(&der)
+        };
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    async fn call(app: &Router, uri: &str, headers: &[(header::HeaderName, String)]) -> Response {
+        let mut request = Request::get(uri);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        app.clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn bearer_header(token: &str) -> (header::HeaderName, String) {
+        (header::AUTHORIZATION, format!("Bearer {token}"))
+    }
+
+    fn challenge(response: &Response) -> String {
+        response
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .expect("a challenge")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    const METADATA_URL: &str =
+        "https://faber.example/.well-known/oauth-protected-resource/external";
+
+    #[tokio::test]
+    async fn a_request_without_a_bearer_token_is_challenged_toward_the_metadata() {
+        let surge = fake_surge().await;
+        let app = app(&api(&surge.issuer));
+
+        let response = call(&app, "/external/v1/probe", &[]).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let challenge = challenge(&response);
+        assert!(
+            challenge.contains(&format!("resource_metadata=\"{METADATA_URL}\"")),
+            "{challenge}"
+        );
+        assert!(challenge.contains("scope=\"projects:use\""), "{challenge}");
+    }
+
+    /// A browser session is not an app's authority, whether it comes as the
+    /// cookie or as the opaque session token `/api/*` accepts as a bearer.
+    #[tokio::test]
+    async fn a_surge_session_gets_no_access() {
+        let surge = fake_surge().await;
+        let app = app(&api(&surge.issuer));
+
+        let cookie = (header::COOKIE, "surge_session=sess_abc".to_owned());
+        let response = call(&app, "/external/v1/probe", &[cookie]).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = call(&app, "/external/v1/probe", &[bearer_header("sess_abc")]).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(challenge(&response).contains("invalid_token"));
+        assert_eq!(surge.introspections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn the_metadata_is_served_without_a_token() {
+        let surge = fake_surge().await;
+        let app = app(&api(&surge.issuer));
+
+        let response = call(&app, "/.well-known/oauth-protected-resource/external", &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(metadata["resource"], RESOURCE);
+        assert_eq!(metadata["authorization_servers"], json!([surge.issuer]));
+    }
+
+    #[tokio::test]
+    async fn an_active_token_with_projects_use_gets_in_and_its_answer_is_cached() {
+        let surge = fake_surge().await;
+        let app = app(&api(&surge.issuer));
+        let token = mint(&surge.issuer, RESOURCE, "projects:use models:use", "j1");
+
+        for _ in 0..3 {
+            let response = call(&app, "/external/v1/probe", &[bearer_header(&token)]).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            surge.introspections.load(Ordering::SeqCst),
+            1,
+            "an active answer is reused within the TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_introspection_calls_inactive_is_refused() {
+        let surge = fake_surge().await;
+        surge.active.store(false, Ordering::SeqCst);
+        let app = app(&api(&surge.issuer));
+        let token = mint(&surge.issuer, RESOURCE, "projects:use", "j2");
+
+        for expected_calls in 1..=2 {
+            let response = call(&app, "/external/v1/probe", &[bearer_header(&token)]).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(challenge(&response).contains("invalid_token"));
+            assert_eq!(
+                surge.introspections.load(Ordering::SeqCst),
+                expected_calls,
+                "an inactive answer is never cached"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_forced_check_ignores_a_cached_active_answer() {
+        let surge = fake_surge().await;
+        let api = api(&surge.issuer);
+        let token = mint(&surge.issuer, RESOURCE, "projects:use", "j3");
+        let claims = api.server.verify(&token).await.unwrap();
+
+        api.ensure_active(&token, &claims).await.unwrap();
+        surge.active.store(false, Ordering::SeqCst);
+        api.ensure_active(&token, &claims).await.unwrap();
+        assert_eq!(surge.introspections.load(Ordering::SeqCst), 1);
+
+        let refused = api.ensure_active_now(&token, &claims).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let refused = api.ensure_active(&token, &claims).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_token_for_another_resource_or_without_projects_use_is_refused() {
+        let surge = fake_surge().await;
+        let app = app(&api(&surge.issuer));
+
+        let elsewhere = mint(
+            &surge.issuer,
+            "https://other.example/mcp",
+            "projects:use",
+            "j4",
+        );
+        let response = call(&app, "/external/v1/probe", &[bearer_header(&elsewhere)]).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let versioned = mint(
+            &surge.issuer,
+            "https://faber.example/external/v1",
+            "projects:use",
+            "j5",
+        );
+        let response = call(&app, "/external/v1/probe", &[bearer_header(&versioned)]).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let narrow = mint(&surge.issuer, RESOURCE, "models:use", "j6");
+        let response = call(&app, "/external/v1/probe", &[bearer_header(&narrow)]).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(challenge(&response).contains("insufficient_scope"));
+
+        let foreign = mint(
+            "https://auth.elsewhere.example",
+            RESOURCE,
+            "projects:use",
+            "j7",
+        );
+        let response = call(&app, "/external/v1/probe", &[bearer_header(&foreign)]).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(surge.introspections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_introspection_endpoint_fails_closed() {
+        let surge = fake_surge().await;
+        let api = api(&surge.issuer);
+        let token = mint(&surge.issuer, RESOURCE, "projects:use", "j8");
+        let claims = api.server.verify(&token).await.unwrap();
+        // Point the client at a port nothing listens on.
+        let api = ExternalApi {
+            introspection_endpoint: OnceCell::new_with(Some("http://127.0.0.1:9/".to_owned())),
+            server: Arc::clone(&api.server),
+            issuer: api.issuer.clone(),
+            service_token: api.service_token.clone(),
+            http: api.http.clone(),
+            active: Cache::new(10),
+        };
+        let refused = api.ensure_active(&token, &claims).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Axum checks nesting when the router is built, and `/external/v1` is
+    /// mounted before any route hangs off it.
+    #[tokio::test]
+    async fn an_empty_v1_router_mounts() {
+        let surge = fake_surge().await;
+        let app = router(&api(&surge.issuer), Router::new(), ());
+        let response = call(&app, "/.well-known/oauth-protected-resource/external", &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn a_configured_external_api_needs_the_service_token() {
+        let settings = ExternalSettings {
+            issuer: Some("https://auth.example".to_owned()),
+            resource_uri: Some(RESOURCE.to_owned()),
+            introspect_ttl: Duration::from_secs(60),
+            jwks_cache_ttl: Duration::from_secs(60),
+        };
+        assert!(ExternalApi::from_settings(&settings, None).is_err());
+        assert!(ExternalApi::from_settings(&settings, Some(" ")).is_err());
+
+        let unmounted = ExternalSettings {
+            issuer: None,
+            ..settings
+        };
+        assert!(
+            ExternalApi::from_settings(&unmounted, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

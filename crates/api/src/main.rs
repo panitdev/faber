@@ -27,6 +27,7 @@ mod db;
 mod definitions;
 mod environments;
 mod error;
+mod external;
 mod inbox;
 mod models;
 mod plugins;
@@ -132,12 +133,13 @@ async fn main() {
         // Reuses `cors_origins` because it answers the same question this zone
         // asks: which browser origins are this API's own frontends.
         session_cors_origins: config.cors_origins.clone(),
+        browser_public_origin: None,
         rate_limiter: None,
         return_origins: None,
         registration: None,
         factor_policy: None,
         allow_inline: None,
-        oauth_bridge: None,
+        multi_account: false,
         maintenance_interval: None,
     });
 
@@ -224,10 +226,35 @@ async fn main() {
     // faber route under it a boot-time panic. The prefix is local addressing only —
     // the proxy strips it before forwarding upstream — but the frontend's surge-client
     // `baseUrl` must match.
-    let app = routes::router()
+    // The external API is called by apps' servers, not by browsers, so it sits
+    // outside `cors`: that layer lets the UI's origins send credentials, which
+    // no `/external` route accepts.
+    let external = match external::ExternalApi::from_settings(
+        &config.external,
+        config.surge_service_token.as_deref(),
+    ) {
+        Ok(Some(api)) => Some(external::router(
+            &api,
+            external::v1_routes(),
+            state.clone(),
+        )),
+        Ok(None) => {
+            tracing::info!(
+                "FABER_OAUTH_ISSUER or FABER_EXTERNAL_RESOURCE_URI is unset; serving no external API"
+            );
+            None
+        }
+        Err(error) => panic!("cannot serve the external API: {error}"),
+    };
+
+    let mut app = routes::router()
         .layer(cors)
         .with_state(state.clone())
-        .nest("/api/surge", browser_router)
+        .nest("/api/surge", browser_router);
+    if let Some(external) = external {
+        app = app.merge(external);
+    }
+    let app = app
         // Preview hosts are a separate origin and must be resolved before the
         // API router considers their paths. The dispatcher only reads durable
         // presentation state; it deliberately has no lifecycle routes.

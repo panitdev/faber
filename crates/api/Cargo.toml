@@ -70,6 +70,14 @@ chacha20poly1305 = "0.10"
 rand = "0.8"
 base64 = "0.22"
 libc = "0.2"
-surge = { git = "https://github.com/panitdev/surge", rev = "37b17b8fad3093eb8ed633b21016659ccdf6c4b3", features = [
+# Caches introspection answers for the external API's access tokens.
+moka = { version = "0.12", features = ["future"] }
+surge = { git = "https://github.com/panitdev/surge", rev = "69f6c2aad1f1683a417daacf860e36f8a048dbb0", features = [
   "router",
+  "resource-server",
 ] }
+
+[dev-dependencies]
+# Mints access tokens against a fake authorization server in the external API's tests.
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+tower = { version = "0.5", features = ["util"] }
