@@ -60,6 +60,18 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 const INTROSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many introspection answers are remembered at once.
 const INTROSPECT_CACHE_ENTRIES: u64 = 100_000;
+/// How often, at most, a managed project's last use is written. Idleness is
+/// counted in days, so an hour is fine enough, and a busy app costs one
+/// write an hour rather than one a request.
+const TOUCH_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// What Faber does when introspection answers that a token whose signature
+/// checked out is no longer active: the user disconnected the app, so the
+/// project the app manages for them is retired.
+#[async_trait::async_trait]
+pub trait OnInactive: Send + Sync {
+    async fn inactive(&self, claims: &ResourceClaims);
+}
 
 /// The resource server and its introspection client. Built once at boot.
 pub struct ExternalApi {
@@ -75,6 +87,12 @@ pub struct ExternalApi {
     /// active answers are kept: an inactive token is refused, and never
     /// becomes active again.
     active: Cache<String, ()>,
+    /// Called on every inactive answer, before the 401. Unset, an inactive
+    /// token is only refused.
+    on_inactive: std::sync::OnceLock<Arc<dyn OnInactive>>,
+    /// The (user, app) pairs whose managed project's last use was written
+    /// within [`TOUCH_EVERY`].
+    touched: Cache<(Uuid, String), ()>,
 }
 
 /// Why an external API could not be built from the configuration.
@@ -130,7 +148,20 @@ impl ExternalApi {
                 .max_capacity(INTROSPECT_CACHE_ENTRIES)
                 .time_to_live(settings.introspect_ttl)
                 .build(),
+            on_inactive: std::sync::OnceLock::new(),
+            touched: Cache::builder()
+                .max_capacity(INTROSPECT_CACHE_ENTRIES)
+                .time_to_live(TOUCH_EVERY)
+                .build(),
         })))
+    }
+
+    /// Sets what happens on an inactive answer. Once: a second call is
+    /// ignored.
+    pub fn on_inactive(&self, hook: Arc<dyn OnInactive>) {
+        if self.on_inactive.set(hook).is_err() {
+            tracing::warn!("the external API's inactive-token hook was set twice");
+        }
     }
 
     /// Refuses `token` unless Surge has answered it as active within the
@@ -160,6 +191,13 @@ impl ExternalApi {
         })?;
         if !active {
             self.active.invalidate(&claims.jti).await;
+            // Awaited, not left running behind the answer: the app that is
+            // told its token is dead must not then see its runs still going.
+            // It holds no connection across the call above, and fails only
+            // into logs; the next request with this token tries again.
+            if let Some(hook) = self.on_inactive.get() {
+                hook.inactive(claims).await;
+            }
             return Err(self.unauthorized("the access token is no longer active"));
         }
         self.active.insert(claims.jti.clone(), ()).await;
@@ -712,7 +750,29 @@ impl FromRequestParts<AppState> for ExternalCaller {
             .await
             .map_err(IntoResponse::into_response)?;
         tracing::Span::current().record("user_id", tracing::field::display(user.id));
+        touch(state, &token, user.id).await;
         Ok(ExternalCaller { token, user })
+    }
+}
+
+/// Records that the app used its managed project for this user, so the idle
+/// sweep leaves it be. Written at most once per [`TOUCH_EVERY`] per user and
+/// app in this process, and the write itself skips a recent enough stamp, so
+/// several processes add little. A failure only goes to the logs: the request
+/// itself is fine.
+async fn touch(state: &AppState, token: &ExternalToken, user: Uuid) {
+    let key = (user, token.claims.client_id.clone());
+    if token.api.touched.contains_key(&key) {
+        return;
+    }
+    let touched = async {
+        let mut conn = state.db.get().await?;
+        managed::touch(&mut conn, user, &key.1, TOUCH_EVERY).await
+    }
+    .await;
+    match touched {
+        Ok(()) => token.api.touched.insert(key, ()).await,
+        Err(error) => tracing::warn!(%error, "a managed project's last use was not recorded"),
     }
 }
 
@@ -812,6 +872,8 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
                 resource_uri: Some(RESOURCE.to_owned()),
                 introspect_ttl: Duration::from_secs(60),
                 jwks_cache_ttl: Duration::from_secs(60),
+                idle_retire: Duration::from_secs(60),
+                retired_keep: Duration::from_secs(60),
             },
             Some(SERVICE_TOKEN),
         )
@@ -1078,6 +1140,71 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
         }
     }
 
+    /// Remembers the (subject, client) of each inactive token it was told of.
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<(String, String)>>);
+
+    #[async_trait::async_trait]
+    impl OnInactive for Told {
+        async fn inactive(&self, claims: &ResourceClaims) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((claims.sub.clone(), claims.client_id.clone()));
+        }
+    }
+
+    /// An inactive answer, whether on a request's own check or on a forced
+    /// one, tells the hook which user and app it was, and still answers 401.
+    /// A failed introspection is not an inactive answer and tells it nothing.
+    #[tokio::test]
+    async fn an_inactive_answer_tells_the_hook_and_answers_401() {
+        let surge = fake_surge().await;
+        let api = api(&surge.issuer);
+        let told = Arc::new(Told::default());
+        api.on_inactive(told.clone());
+        let app = app(&api);
+        let expected = (
+            "00000000-0000-0000-0000-000000000001".to_owned(),
+            "app_client".to_owned(),
+        );
+
+        let token = mint(&surge.issuer, RESOURCE, "projects:use", "h1");
+        let response = call(&app, "/external/v1/probe", &[bearer_header(&token)]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(told.0.lock().unwrap().is_empty());
+
+        surge.active.store(false, Ordering::SeqCst);
+        let forced = mint(&surge.issuer, RESOURCE, "projects:use", "h2");
+        let claims = api.server.verify(&forced).await.unwrap();
+        let refused = api.ensure_active_now(&forced, &claims).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(*told.0.lock().unwrap(), std::slice::from_ref(&expected));
+
+        let fresh = mint(&surge.issuer, RESOURCE, "projects:use", "h3");
+        let response = call(&app, "/external/v1/probe", &[bearer_header(&fresh)]).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(*told.0.lock().unwrap(), [expected.clone(), expected]);
+
+        let unreachable = ExternalApi {
+            introspection_endpoint: OnceCell::new_with(Some("http://127.0.0.1:9/".to_owned())),
+            server: Arc::clone(&api.server),
+            issuer: api.issuer.clone(),
+            service_token: api.service_token.clone(),
+            http: api.http.clone(),
+            active: Cache::new(10),
+            on_inactive: std::sync::OnceLock::new(),
+            touched: Cache::new(10),
+        };
+        unreachable.on_inactive(told.clone());
+        let failed = unreachable
+            .ensure_active(&fresh, &claims)
+            .await
+            .unwrap_err();
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(told.0.lock().unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn the_forced_check_ignores_a_cached_active_answer() {
         let surge = fake_surge().await;
@@ -1149,6 +1276,8 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
             service_token: api.service_token.clone(),
             http: api.http.clone(),
             active: Cache::new(10),
+            on_inactive: std::sync::OnceLock::new(),
+            touched: Cache::new(10),
         };
         let refused = api.ensure_active(&token, &claims).await.unwrap_err();
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1171,6 +1300,8 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
             resource_uri: Some(RESOURCE.to_owned()),
             introspect_ttl: Duration::from_secs(60),
             jwks_cache_ttl: Duration::from_secs(60),
+            idle_retire: Duration::from_secs(60),
+            retired_keep: Duration::from_secs(60),
         };
         assert!(ExternalApi::from_settings(&settings, None).is_err());
         assert!(ExternalApi::from_settings(&settings, Some(" ")).is_err());

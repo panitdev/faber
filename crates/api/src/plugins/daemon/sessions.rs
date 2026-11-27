@@ -253,6 +253,19 @@ impl From<Failed<SendError>> for SendError {
     }
 }
 
+/// Holds back every [`Sessions::open`] of `binding` until the caller's
+/// transaction ends.
+pub(crate) async fn hold_opens(
+    conn: &mut AsyncPgConnection,
+    binding: &BindingKey,
+) -> Result<(), diesel::result::Error> {
+    lock(conn, open_lock(binding)).await
+}
+
+fn open_lock(binding: &BindingKey) -> String {
+    format!("binding_session:{binding}")
+}
+
 async fn lock(conn: &mut AsyncPgConnection, name: String) -> Result<(), diesel::result::Error> {
     diesel::sql_query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind::<Text, _>(name)
@@ -299,13 +312,23 @@ async fn workspace_for(
 ) -> Result<Uuid, Failed<SessionError>> {
     use crate::schema::{project, workspace};
     use diesel::{ExpressionMethods, QueryDsl};
-    let found: Option<(Uuid, Option<String>)> = project::table
+    let found: Option<(Uuid, Option<String>, bool)> = project::table
         .filter(project::id.eq(project))
-        .select((project::owner_id, project::managed_by_client))
+        .select((
+            project::owner_id,
+            project::managed_by_client,
+            project::retired_at.is_not_null(),
+        ))
         .first(conn)
         .await
         .optional()?;
-    let (owner, managed_by) = found.ok_or(Failed::Answer(SessionError::Gone))?;
+    let (owner, managed_by, retired) = found.ok_or(Failed::Answer(SessionError::Gone))?;
+    // Retirement holds this binding's open lock while it closes every
+    // session, so an open that waited on it reads the retirement here and
+    // makes nothing that would outlive it.
+    if retired {
+        return Err(Failed::Answer(SessionError::Gone));
+    }
     if managed_by.is_none() {
         return Ok(crate::access::personal_workspace(conn, owner).await?.id);
     }
@@ -549,7 +572,7 @@ impl Sessions {
                 async move {
                     // Per binding, not per key: the session count below must
                     // not be passed by two opens of different keys at once.
-                    lock(conn, format!("binding_session:{binding}")).await?;
+                    lock(conn, open_lock(&binding)).await?;
                     let live: Option<Opened> = diesel::sql_query(
                         "SELECT b.session_id, s.closed_at \
                          FROM binding_session b JOIN session s ON s.id = b.session_id \

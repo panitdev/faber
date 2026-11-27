@@ -100,6 +100,29 @@ pub async fn live(
     }))
 }
 
+/// Stamps the live project `client_id` manages for `owner` as used now,
+/// unless it was stamped within `every`, so that a busy app costs a write per
+/// `every` rather than one per request. No project, no write.
+pub async fn touch(
+    conn: &mut AsyncPgConnection,
+    owner: Uuid,
+    client_id: &str,
+    every: std::time::Duration,
+) -> ApiResult<()> {
+    diesel::sql_query(
+        "UPDATE project SET last_used_at = now() \
+         WHERE owner_id = $1 AND managed_by_client = $2 AND retired_at IS NULL \
+           AND last_used_at < now() - make_interval(secs => $3)",
+    )
+    .bind::<SqlUuid, _>(owner)
+    .bind::<Text, _>(client_id)
+    .bind::<diesel::sql_types::Double, _>(every.as_secs_f64())
+    .execute(conn)
+    .await
+    .map(|_| ())
+    .map_err(|err| AppError::db(err, "managed.touch"))
+}
+
 /// [`live`], creating the project, its workspace and its integration binding
 /// in one transaction when there is none. Concurrent first calls converge
 /// on one project: the unique index on live managed projects decides which

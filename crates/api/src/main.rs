@@ -38,6 +38,7 @@ mod plugins;
 #[allow(dead_code)]
 mod presentation;
 mod resolve;
+mod retire;
 mod routes;
 mod run;
 mod said;
@@ -197,6 +198,9 @@ async fn main() {
     };
     state.plugins.attach(state.clone());
     spawn_shutdown(std::sync::Arc::clone(&state.plugins));
+    // Managed projects retire when their app goes idle and are deleted once
+    // kept long enough, whether or not this process serves the external API.
+    retire::spawn_sweep(state.clone());
 
     let cors_origins = config
         .cors_origins
@@ -237,11 +241,12 @@ async fn main() {
         &config.external,
         config.surge_service_token.as_deref(),
     ) {
-        Ok(Some(api)) => Some(external::router(
-            &api,
-            external::v1_routes(),
-            state.clone(),
-        )),
+        Ok(Some(api)) => {
+            // A token introspection calls inactive means the user
+            // disconnected the app: its project is retired.
+            api.on_inactive(Arc::new(retire::OnDisconnect::new(&state)));
+            Some(external::router(&api, external::v1_routes(), state.clone()))
+        }
         Ok(None) => {
             tracing::info!(
                 "FABER_OAUTH_ISSUER or FABER_EXTERNAL_RESOURCE_URI is unset; serving no external API"

@@ -294,6 +294,7 @@ diesel::table! {
         max_session_agents -> Nullable<Int4>,
         managed_by_client -> Nullable<Text>,
         retired_at -> Nullable<Timestamptz>,
+        last_used_at -> Timestamptz,
     }
 }
 

@@ -100,7 +100,17 @@ pub struct ExternalSettings {
     pub introspect_ttl: Duration,
     /// `FABER_OAUTH_JWKS_CACHE_SECS`: how long Surge's signing keys are cached.
     pub jwks_cache_ttl: Duration,
+    /// `FABER_IDLE_RETIRE_SECS`: how long a managed project may go without a
+    /// request before it is retired, for an app that stopped calling.
+    pub idle_retire: Duration,
+    /// `FABER_RETIRED_KEEP_SECS`: how long a retired managed project is kept
+    /// before it is deleted.
+    pub retired_keep: Duration,
 }
+
+/// Thirty days, the default for both how long a managed project may go idle
+/// and how long a retired one is kept.
+const THIRTY_DAYS_SECS: u64 = 30 * 24 * 60 * 60;
 
 impl ExternalSettings {
     pub fn from_env() -> Self {
@@ -131,6 +141,16 @@ impl ExternalSettings {
                 "FABER_OAUTH_JWKS_CACHE_SECS",
                 var("FABER_OAUTH_JWKS_CACHE_SECS"),
                 300,
+            )?),
+            idle_retire: Duration::from_secs(parse_var(
+                "FABER_IDLE_RETIRE_SECS",
+                var("FABER_IDLE_RETIRE_SECS"),
+                THIRTY_DAYS_SECS,
+            )?),
+            retired_keep: Duration::from_secs(parse_var(
+                "FABER_RETIRED_KEEP_SECS",
+                var("FABER_RETIRED_KEEP_SECS"),
+                THIRTY_DAYS_SECS,
             )?),
         })
     }
@@ -369,6 +389,22 @@ mod tests {
             Some("https://faber.example/external")
         );
         assert_eq!(read.introspect_ttl, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn managed_projects_retire_after_thirty_idle_days_and_are_kept_thirty_more() {
+        let month = Duration::from_secs(30 * 24 * 60 * 60);
+        let read = external(&[]).unwrap();
+        assert_eq!((read.idle_retire, read.retired_keep), (month, month));
+
+        let read = external(&[
+            ("FABER_IDLE_RETIRE_SECS", "3600"),
+            ("FABER_RETIRED_KEEP_SECS", "60"),
+        ])
+        .unwrap();
+        assert_eq!(read.idle_retire, Duration::from_secs(3600));
+        assert_eq!(read.retired_keep, Duration::from_secs(60));
+        assert!(external(&[("FABER_IDLE_RETIRE_SECS", "soon")]).is_err());
     }
 
     #[test]

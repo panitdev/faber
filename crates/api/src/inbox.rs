@@ -82,6 +82,10 @@ pub trait Launcher: Send + Sync + 'static {
 
     /// Stops the agents `session` spawned, for one being closed.
     async fn stop_under(&self, session: Uuid);
+
+    /// Stops `session`'s own runs under way and its agents', for one closed
+    /// because nobody may spend on it any more.
+    async fn stop(&self, session: Uuid);
 }
 
 /// Decides whether a session with waiting messages may start a run now, for
@@ -446,6 +450,13 @@ impl Inbox {
         }
     }
 
+    /// Stops `session`'s runs under way, and those of the agents it spawned.
+    pub async fn stop(&self, session: Uuid) {
+        if let Some(launcher) = self.launcher.get() {
+            launcher.stop(session).await;
+        }
+    }
+
     /// A run of `session` ended: its next run takes what waits on it, and
     /// sessions that were held back behind it may start theirs.
     pub async fn run_ended(&self, session: Uuid) {
@@ -749,6 +760,23 @@ impl Launcher for StateLauncher {
         crate::subagents::stop_under(&state.db, &state.interrupts, &state.agent_stops, session)
             .await;
     }
+
+    async fn stop(&self, session: Uuid) {
+        let state = &self.0;
+        match state.db.get().await {
+            // Not as its spawner would: a top-level session has none to
+            // report to.
+            Ok(mut conn) => {
+                if let Err(error) =
+                    crate::subagents::halt(&mut conn, &state.interrupts, None, session).await
+                {
+                    tracing::warn!(%session, %error, "its runs were not stopped");
+                }
+            }
+            Err(error) => tracing::warn!(%session, %error, "its runs were not stopped"),
+        }
+        self.stop_under(session).await;
+    }
 }
 
 #[cfg(test)]
@@ -766,6 +794,8 @@ pub(crate) mod testing {
         pub refuse: std::sync::atomic::AtomicBool,
         /// The sessions whose agents were stopped.
         pub stopped_under: Mutex<Vec<Uuid>>,
+        /// The sessions whose own runs were stopped.
+        pub stopped: Mutex<Vec<Uuid>>,
     }
 
     impl FakeLauncher {
@@ -806,6 +836,11 @@ pub(crate) mod testing {
 
         async fn stop_under(&self, session: Uuid) {
             self.stopped_under.lock().unwrap().push(session);
+        }
+
+        async fn stop(&self, session: Uuid) {
+            self.end(session);
+            self.stopped.lock().unwrap().push(session);
         }
     }
 }
