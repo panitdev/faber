@@ -9,6 +9,13 @@
 //! `introspect_ttl`, because an offline check cannot see a user disconnecting
 //! the app, and Faber owns the resource, so Surge answers it.
 //!
+//! The protected resource metadata is Faber's own document rather than the one
+//! `surge::resource` generates. Surge lists `required_scopes` as
+//! `scopes_supported`, but that field is also the floor every guarded route
+//! enforces, which is only `projects:use`. An app that requests exactly what
+//! the metadata names would then never ask for `models:use`, which the routes
+//! that start runs need.
+//!
 //! Only an `Authorization: Bearer` access token gets in. Surge session
 //! tokens, and the `surge_session` cookie, belong to `/api/*`: the guard
 //! never reads cookies, and a session token is not a JWT, so it fails
@@ -40,9 +47,12 @@ use crate::{
 /// Everything on an app's managed project for this user.
 pub const PROJECTS_USE: &str = "projects:use";
 /// Runs that spend the user's models and credentials. Routes that start a run
-/// check it themselves, so that they can say which scope is missing.
+/// take [`ModelsUse`], so that they can say which scope is missing.
 #[allow(dead_code)]
 pub const MODELS_USE: &str = "models:use";
+
+/// Every scope the external API understands, as the metadata lists them.
+const ADVERTISED_SCOPES: [&str; 2] = [PROJECTS_USE, MODELS_USE];
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -206,6 +216,35 @@ impl ExternalApi {
             .map(String::as_str)
     }
 
+    /// A 403 for a token that lacks `scope`. The challenge names every scope the
+    /// external API understands, not only the missing one, because a client that
+    /// re-authorizes asks for exactly the set the challenge names.
+    fn insufficient_scope(&self, scope: &str) -> Response {
+        let description = format!("this token does not carry the required scope: {scope}");
+        let mut response = (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "insufficient_scope",
+                "error_description": description,
+                "scope": ADVERTISED_SCOPES.join(" "),
+            })),
+        )
+            .into_response();
+        if let Ok(value) = self
+            .server
+            .challenge_with_scope(
+                Some(("insufficient_scope", &description)),
+                &ADVERTISED_SCOPES,
+            )
+            .parse()
+        {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, value);
+        }
+        response
+    }
+
     /// A 401 carrying the challenge that points at this resource's metadata.
     fn unauthorized(&self, description: &str) -> Response {
         let mut response = (
@@ -310,7 +349,24 @@ where
     Router::new()
         .nest("/external/v1", guarded)
         .with_state(state)
-        .merge(api.server.router())
+        .merge(metadata_router(api))
+}
+
+/// The RFC 9728 document, at the path the RFC derives from the resource URI.
+/// It carries what Surge's generated one did, except that `scopes_supported`
+/// lists every scope the API understands instead of only the floor.
+fn metadata_router(api: &Arc<ExternalApi>) -> Router {
+    let config = api.server.config();
+    let document = json!({
+        "resource": config.resource_uri.trim_end_matches('/'),
+        "authorization_servers": [config.issuer.trim_end_matches('/')],
+        "scopes_supported": ADVERTISED_SCOPES,
+        "bearer_methods_supported": ["header"],
+    });
+    Router::new().route(
+        &api.server.metadata_path(),
+        get(move || async move { Json(document) }),
+    )
 }
 
 /// A verified access token that introspection still answers as active.
@@ -322,6 +378,15 @@ pub struct ExternalToken {
 }
 
 impl ExternalToken {
+    /// A 403 `insufficient_scope` unless the token carries `scope`.
+    pub fn require_scope(&self, scope: &str) -> Result<(), Response> {
+        if self.claims.has_scope(scope) {
+            Ok(())
+        } else {
+            Err(self.api.insufficient_scope(scope))
+        }
+    }
+
     /// Introspects the token again, ignoring any cached answer.
     pub async fn ensure_active_now(&self) -> Result<(), Response> {
         self.api.ensure_active_now(&self.token, &self.claims).await
@@ -343,6 +408,22 @@ impl<S: Send + Sync> FromRequestParts<S> for ExternalToken {
         let token = token.to_owned();
         api.ensure_active(&token, &claims).await?;
         Ok(ExternalToken { claims, token, api })
+    }
+}
+
+/// Requires `models:use`, for routes that start runs. A token without it gets
+/// a 403 `insufficient_scope` whose challenge names both scopes, so the app
+/// can send the user back to consent with the full set. Take it before
+/// [`ExternalCaller`] so the scope is refused before the user is looked up.
+pub struct ModelsUse(pub ExternalToken);
+
+impl<S: Send + Sync> FromRequestParts<S> for ModelsUse {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let token = ExternalToken::from_request_parts(parts, state).await?;
+        token.require_scope(MODELS_USE)?;
+        Ok(ModelsUse(token))
     }
 }
 
@@ -481,12 +562,14 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
 
     /// The external router with one route that echoes what the extractor saw.
     fn app(api: &Arc<ExternalApi>) -> Router {
-        let v1 = Router::new().route(
-            "/probe",
-            get(|token: ExternalToken| async move {
-                Json(json!({ "sub": token.claims.sub, "client_id": token.claims.client_id }))
-            }),
-        );
+        let v1 = Router::new()
+            .route(
+                "/probe",
+                get(|token: ExternalToken| async move {
+                    Json(json!({ "sub": token.claims.sub, "client_id": token.claims.client_id }))
+                }),
+            )
+            .route("/run", get(|_: ModelsUse| async { "started" }));
         router(api, v1, ())
     }
 
@@ -587,6 +670,45 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
         let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(metadata["resource"], RESOURCE);
         assert_eq!(metadata["authorization_servers"], json!([surge.issuer]));
+        assert_eq!(
+            metadata["scopes_supported"],
+            json!(["projects:use", "models:use"])
+        );
+        assert_eq!(metadata["bearer_methods_supported"], json!(["header"]));
+    }
+
+    #[tokio::test]
+    async fn a_run_route_wants_models_use_and_says_so() {
+        let surge = fake_surge().await;
+        let app = app(&api(&surge.issuer));
+
+        let narrow = mint(&surge.issuer, RESOURCE, "projects:use", "m1");
+        let response = call(&app, "/external/v1/run", &[bearer_header(&narrow)]).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let challenge = challenge(&response);
+        assert!(challenge.starts_with("Bearer "), "{challenge}");
+        assert!(
+            challenge.contains("error=\"insufficient_scope\""),
+            "{challenge}"
+        );
+        assert!(
+            challenge.contains("scope=\"projects:use models:use\""),
+            "{challenge}"
+        );
+        assert!(
+            challenge.contains(&format!("resource_metadata=\"{METADATA_URL}\"")),
+            "{challenge}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "insufficient_scope");
+        assert_eq!(body["scope"], "projects:use models:use");
+
+        let wide = mint(&surge.issuer, RESOURCE, "projects:use models:use", "m2");
+        let response = call(&app, "/external/v1/run", &[bearer_header(&wide)]).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
