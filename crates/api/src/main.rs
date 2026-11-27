@@ -31,6 +31,7 @@ mod external;
 mod inbox;
 mod integration;
 mod managed;
+mod model_choice;
 mod models;
 mod plugins;
 #[allow(dead_code)]

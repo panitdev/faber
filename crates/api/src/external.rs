@@ -41,15 +41,14 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    auth::SurgeIdentity, config::ExternalSettings, integration, managed, models::user::User,
-    state::AppState,
+    auth::SurgeIdentity, config::ExternalSettings, integration, managed, model_choice,
+    models::user::User, state::AppState,
 };
 
 /// Everything on an app's managed project for this user.
 pub const PROJECTS_USE: &str = "projects:use";
 /// Runs that spend the user's models and credentials. Routes that start a run
 /// take [`ModelsUse`], so that they can say which scope is missing.
-#[allow(dead_code)]
 pub const MODELS_USE: &str = "models:use";
 
 /// Every scope the external API understands, as the metadata lists them.
@@ -289,6 +288,7 @@ fn misconfigured() -> Response {
 pub fn v1_routes() -> Router<AppState> {
     Router::new()
         .route("/project", get(project))
+        .route("/models", get(models))
         .route("/projects/{id}/tools", put(put_tools))
 }
 
@@ -299,6 +299,25 @@ async fn project(State(state): State<AppState>, caller: ExternalCaller) -> Respo
     match managed_project(&state, &caller).await {
         Ok(found) => Json(json!({ "id": found.id })).into_response(),
         Err(response) => response,
+    }
+}
+
+/// `GET /external/v1/models`: the user's model aliases, and the thinking
+/// efforts each takes, for the app to name when it starts a run. Never the
+/// provider, endpoint or credential behind an alias.
+async fn models(
+    _scope: ModelsUse,
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+) -> Response {
+    let result = async {
+        let mut conn = state.db.get().await?;
+        model_choice::list(&mut conn, caller.user.id).await
+    }
+    .await;
+    match result {
+        Ok(models) => Json(json!({ "models": models })).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -444,7 +463,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ExternalToken {
 /// a 403 `insufficient_scope` whose challenge names both scopes, so the app
 /// can send the user back to consent with the full set. Take it before
 /// [`ExternalCaller`] so the scope is refused before the user is looked up.
-pub struct ModelsUse(pub ExternalToken);
+pub struct ModelsUse(#[allow(dead_code)] pub ExternalToken);
 
 impl<S: Send + Sync> FromRequestParts<S> for ModelsUse {
     type Rejection = Response;
