@@ -219,12 +219,16 @@ impl ExternalApi {
     /// A 403 for a token that lacks `scope`. The challenge names every scope the
     /// external API understands, not only the missing one, because a client that
     /// re-authorizes asks for exactly the set the challenge names.
-    fn insufficient_scope(&self, scope: &str) -> Response {
+    ///
+    /// The challenge always carries RFC 6750's `insufficient_scope`, which is
+    /// what OAuth clients act on. The body's `error` is `code`, so the API can
+    /// name the refusal more precisely for the app's own handling.
+    fn insufficient_scope(&self, scope: &str, code: &str) -> Response {
         let description = format!("this token does not carry the required scope: {scope}");
         let mut response = (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "insufficient_scope",
+                "error": code,
                 "error_description": description,
                 "scope": ADVERTISED_SCOPES.join(" "),
             })),
@@ -426,12 +430,13 @@ pub struct ExternalToken {
 }
 
 impl ExternalToken {
-    /// A 403 `insufficient_scope` unless the token carries `scope`.
-    pub fn require_scope(&self, scope: &str) -> Result<(), Response> {
+    /// A 403 unless the token carries `scope`. The challenge says
+    /// `insufficient_scope`; the body's `error` is `code`.
+    pub fn require_scope(&self, scope: &str, code: &str) -> Result<(), Response> {
         if self.claims.has_scope(scope) {
             Ok(())
         } else {
-            Err(self.api.insufficient_scope(scope))
+            Err(self.api.insufficient_scope(scope, code))
         }
     }
 
@@ -460,8 +465,10 @@ impl<S: Send + Sync> FromRequestParts<S> for ExternalToken {
 }
 
 /// Requires `models:use`, for routes that start runs. A token without it gets
-/// a 403 `insufficient_scope` whose challenge names both scopes, so the app
-/// can send the user back to consent with the full set. Take it before
+/// a 403 whose RFC 6750 challenge says `insufficient_scope` and names both
+/// scopes, so the app can send the user back to consent with the full set.
+/// The body's error code is `models_scope_required`, which is what the
+/// integrator docs promise for a run refused for want of this scope. Take it before
 /// [`ExternalCaller`] so the scope is refused before the user is looked up.
 pub struct ModelsUse(#[allow(dead_code)] pub ExternalToken);
 
@@ -470,7 +477,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ModelsUse {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let token = ExternalToken::from_request_parts(parts, state).await?;
-        token.require_scope(MODELS_USE)?;
+        token.require_scope(MODELS_USE, "models_scope_required")?;
         Ok(ModelsUse(token))
     }
 }
@@ -751,7 +758,7 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["error"], "insufficient_scope");
+        assert_eq!(body["error"], "models_scope_required");
         assert_eq!(body["scope"], "projects:use models:use");
 
         let wide = mint(&surge.issuer, RESOURCE, "projects:use models:use", "m2");
