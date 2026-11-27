@@ -292,6 +292,8 @@ diesel::table! {
         updated_at -> Timestamptz,
         max_agent_runs -> Nullable<Int4>,
         max_session_agents -> Nullable<Int4>,
+        managed_by_client -> Nullable<Text>,
+        retired_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -433,6 +435,7 @@ diesel::table! {
         kind -> Text,
         user_id -> Nullable<Uuid>,
         created_at -> Int8,
+        project_id -> Nullable<Uuid>,
     }
 }
 

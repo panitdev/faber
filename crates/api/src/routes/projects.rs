@@ -194,6 +194,11 @@ fn project_reply(status: StatusCode, found: &Project, bindings: &[ProjectBinding
 
 /// The caller's project, or 404 — whether someone else's project exists is
 /// not the caller's business.
+///
+/// A project an app manages for the caller is not one of theirs here: the
+/// app holds it, and the user has no view of it, so it answers 404 exactly
+/// as someone else's does. Every `/api/projects*` route finds its project
+/// through this, [`locked`] or [`listed`].
 pub(super) async fn owned(
     conn: &mut AsyncPgConnection,
     user_id: Uuid,
@@ -202,6 +207,7 @@ pub(super) async fn owned(
     project::table
         .filter(project::id.eq(id))
         .filter(project::owner_id.eq(user_id))
+        .filter(project::managed_by_client.is_null())
         .select(Project::as_select())
         .first(conn)
         .await
@@ -221,6 +227,7 @@ async fn locked(
     let found: Project = project::table
         .filter(project::id.eq(id))
         .filter(project::owner_id.eq(user_id))
+        .filter(project::managed_by_client.is_null())
         .for_update()
         .select(Project::as_select())
         .first(conn)
@@ -405,6 +412,24 @@ fn bind_error(error: BindError) -> AppError {
 // Projects
 // ---------------------------------------------------------------------------
 
+/// The caller's projects, most recently changed first. Those an app manages
+/// for them are left out, as [`owned`] leaves them out.
+async fn listed(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    limit: i64,
+) -> ApiResult<Vec<Project>> {
+    project::table
+        .filter(project::owner_id.eq(user_id))
+        .filter(project::managed_by_client.is_null())
+        .order(project::updated_at.desc())
+        .limit(limit)
+        .select(Project::as_select())
+        .load(conn)
+        .await
+        .map_err(|err| AppError::db(err, "projects.list"))
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     limit: Option<i64>,
@@ -416,14 +441,7 @@ async fn list(
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<ProjectResponse>>> {
     let mut conn = state.db.get().await?;
-    let projects: Vec<Project> = project::table
-        .filter(project::owner_id.eq(user.id))
-        .order(project::updated_at.desc())
-        .limit(clamp_limit(query.limit))
-        .select(Project::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(|err| AppError::db(err, "projects.list"))?;
+    let projects = listed(&mut conn, user.id, clamp_limit(query.limit)).await?;
 
     let ids: Vec<Uuid> = projects.iter().map(|found| found.id).collect();
     let mut rows: Vec<ProjectBinding> = project_binding::table
@@ -1444,6 +1462,72 @@ mod tests {
         .await
         .unwrap();
         id
+    }
+
+    /// A project an app manages for the user is out of reach of every
+    /// project route, which all find their project through `owned`, `locked`
+    /// or `listed`, and it takes none of the user's project names.
+    #[tokio::test]
+    #[ignore = "needs the database: set DATABASE_URL"]
+    async fn a_managed_project_is_hidden_from_its_owner() {
+        let url = std::env::var("DATABASE_URL").expect("set DATABASE_URL (see .env)");
+        let pool = crate::db::init_pool(&url).await;
+        let mut conn = pool.get().await.unwrap();
+        let ann = user(&mut conn).await;
+        let managed = crate::managed::get_or_create(&mut conn, ann, "app_one")
+            .await
+            .unwrap();
+
+        let found = owned(&mut conn, ann, managed.id).await;
+        assert!(matches!(found, Err(AppError::NotFound)), "{found:?}");
+        let found = locked(&mut conn, ann, managed.id, None).await;
+        assert!(matches!(found, Err(AppError::NotFound)), "{found:?}");
+        assert!(listed(&mut conn, ann, 100).await.unwrap().is_empty());
+
+        // The name the managed project has is still free for the user.
+        let mine = Uuid::now_v7();
+        diesel::insert_into(project::table)
+            .values(&NewProject {
+                id: mine,
+                owner_id: ann,
+                name: "app_one",
+                description: "",
+            })
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        // And the user's own projects are unaffected.
+        assert_eq!(owned(&mut conn, ann, mine).await.unwrap().id, mine);
+        let ids: Vec<Uuid> = listed(&mut conn, ann, 100)
+            .await
+            .unwrap()
+            .iter()
+            .map(|found| found.id)
+            .collect();
+        assert_eq!(ids, [mine]);
+        // Two of the user's own still cannot share one.
+        let again = diesel::insert_into(project::table)
+            .values(&NewProject {
+                id: Uuid::now_v7(),
+                owner_id: ann,
+                name: "app_one",
+                description: "",
+            })
+            .execute(&mut conn)
+            .await
+            .map_err(|err| name_taken(err, "test"));
+        assert!(
+            matches!(
+                again,
+                Err(AppError::Coded {
+                    code: "name-taken",
+                    ..
+                })
+            ),
+            "{again:?}"
+        );
+
+        crate::managed::tests::forget(&mut conn, &[ann]).await;
     }
 
     #[tokio::test]

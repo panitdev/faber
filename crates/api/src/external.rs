@@ -19,9 +19,10 @@ use std::time::Duration;
 
 use axum::{
     Extension, Json, Router,
-    extract::FromRequestParts,
+    extract::{FromRequestParts, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
+    routing::get,
 };
 use moka::future::Cache;
 use serde::Deserialize;
@@ -32,7 +33,9 @@ use surge::resource::{
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::{auth::SurgeIdentity, config::ExternalSettings, models::user::User, state::AppState};
+use crate::{
+    auth::SurgeIdentity, config::ExternalSettings, managed, models::user::User, state::AppState,
+};
 
 /// Everything on an app's managed project for this user.
 pub const PROJECTS_USE: &str = "projects:use";
@@ -244,7 +247,50 @@ fn misconfigured() -> Response {
 
 /// The routes under `/external/v1`. Every one of them is behind the guard.
 pub fn v1_routes() -> Router<AppState> {
-    Router::new()
+    Router::new().route("/project", get(project))
+}
+
+/// `GET /external/v1/project`: the project this app manages for the user,
+/// made on the first call. The user never sees it; the app learns its id
+/// here and names it in every later call.
+async fn project(State(state): State<AppState>, caller: ExternalCaller) -> Response {
+    match managed_project(&state, &caller).await {
+        Ok(found) => Json(json!({ "id": found.id })).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn managed_project(
+    state: &AppState,
+    caller: &ExternalCaller,
+) -> Result<managed::ManagedProject, Response> {
+    let client_id = caller.token.claims.client_id.as_str();
+    if client_id.trim().is_empty() {
+        return Err(caller
+            .token
+            .api
+            .unauthorized("the access token names no client"));
+    }
+    let connect = || async {
+        state
+            .db
+            .get()
+            .await
+            .map_err(|error| crate::error::AppError::from(error).into_response())
+    };
+    if let Some(found) = managed::live(&mut *connect().await?, caller.user.id, client_id)
+        .await
+        .map_err(IntoResponse::into_response)?
+    {
+        return Ok(found);
+    }
+    // Making a project is the moment a stale answer matters most: a user who
+    // just disconnected the app must not get a fresh project for it. No
+    // connection is held while Surge answers.
+    caller.token.ensure_active_now().await?;
+    managed::get_or_create(&mut *connect().await?, caller.user.id, client_id)
+        .await
+        .map_err(IntoResponse::into_response)
 }
 
 /// `v1` mounted at `/external/v1` behind the token guard, which requires
@@ -277,7 +323,6 @@ pub struct ExternalToken {
 
 impl ExternalToken {
     /// Introspects the token again, ignoring any cached answer.
-    #[allow(dead_code)]
     pub async fn ensure_active_now(&self) -> Result<(), Response> {
         self.api.ensure_active_now(&self.token, &self.claims).await
     }
@@ -302,7 +347,6 @@ impl<S: Send + Sync> FromRequestParts<S> for ExternalToken {
 }
 
 /// The user an external request acts for, with the token it came with.
-#[allow(dead_code)]
 pub struct ExternalCaller {
     pub token: ExternalToken,
     pub user: User,

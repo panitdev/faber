@@ -29,6 +29,7 @@ mod environments;
 mod error;
 mod external;
 mod inbox;
+mod managed;
 mod models;
 mod plugins;
 #[allow(dead_code)]
