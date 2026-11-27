@@ -28,7 +28,9 @@ mod definitions;
 mod environments;
 mod error;
 mod external;
+mod external_events;
 mod external_sessions;
+mod external_stream;
 mod inbox;
 mod integration;
 mod managed;
@@ -180,6 +182,8 @@ async fn main() {
     }
     plugins.spawn_reaper();
 
+    let runs: run::RunRegistry = Default::default();
+    let external_streams = external_stream::ExternalStreams::new(db.clone(), runs.clone());
     let state = AppState {
         db,
         config: config.clone(),
@@ -187,7 +191,7 @@ async fn main() {
         auth,
         master_key,
         search,
-        runs: Default::default(),
+        runs,
         interrupts: Default::default(),
         agents,
         ssh: Default::default(),
@@ -195,6 +199,7 @@ async fn main() {
         plugins,
         inbox,
         agent_stops: Default::default(),
+        external_streams,
     };
     state.plugins.attach(state.clone());
     spawn_shutdown(std::sync::Arc::clone(&state.plugins));

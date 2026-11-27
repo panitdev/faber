@@ -454,6 +454,8 @@ async fn retry(
 
     let sender = runner::open_run(&state.runs, session_id);
     let interrupt = runner::open_interrupt(&state.interrupts, run_id);
+    // Before the first event, so an app's stream misses none of the run.
+    state.external_streams.run_opened(session_id, &sender);
     for event in input_events {
         let _ = sender.send(event);
     }

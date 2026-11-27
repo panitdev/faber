@@ -41,8 +41,9 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    auth::SurgeIdentity, config::ExternalSettings, error::AppError, external_sessions, integration,
-    managed, model_choice, models::user::User, plugins::daemon::BindingKey, state::AppState,
+    auth::SurgeIdentity, config::ExternalSettings, error::AppError, external_events,
+    external_sessions, external_stream, integration, managed, model_choice, models::user::User,
+    plugins::daemon::BindingKey, state::AppState,
 };
 
 /// Everything on an app's managed project for this user.
@@ -335,6 +336,8 @@ pub fn v1_routes() -> Router<AppState> {
         .route("/projects/{id}/sessions", post(open_session))
         .route("/projects/{id}/sessions/{sid}/messages", post(send_message))
         .route("/projects/{id}/sessions/{sid}", delete(archive_session))
+        .route("/projects/{id}/stream", get(project_stream))
+        .route("/projects/{id}/sessions/{sid}/stream", get(session_stream))
 }
 
 /// The body of `POST /external/v1/projects/{id}/sessions`. The key travels
@@ -532,6 +535,129 @@ async fn archive_session(
     }
 }
 
+/// `GET /external/v1/projects/{id}/stream`: server-sent events of every
+/// session of the project, subagents included, each tagged with its session.
+/// While one is open the app counts as there to answer its tool calls.
+async fn project_stream(
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+    Path(project): Path<Uuid>,
+) -> Response {
+    match caller_binding(&state, &caller, project).await {
+        Ok(_) => open_stream(state, caller, project, external_stream::Scope::Project).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `GET …/sessions/{sid}/stream`: server-sent events of one session the app
+/// opened, and of the subagents under it, tagged with their own session ids.
+async fn session_stream(
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+    Path((project, session)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let checked = async {
+        let binding = caller_binding(&state, &caller, project).await?;
+        let mut conn = state.db.get().await?;
+        external_sessions::opened(&mut conn, &binding, session).await
+    }
+    .await;
+    match checked {
+        Ok(()) => {
+            open_stream(
+                state,
+                caller,
+                project,
+                external_stream::Scope::Session(session),
+            )
+            .await
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn open_stream(
+    state: AppState,
+    caller: ExternalCaller,
+    project: Uuid,
+    scope: external_stream::Scope,
+) -> Response {
+    let liveness = StreamLiveness::new(&state, caller, project);
+    let events = Arc::clone(&state.external_streams)
+        .open(project, scope, liveness)
+        .await;
+    axum::response::sse::Sse::new(events)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(external_stream::KEEP_ALIVE))
+        .into_response()
+}
+
+/// How long before its token expires a stream ends. The token is never
+/// introspected this close to its expiry: introspection would call an expired
+/// token inactive, which reads as the user disconnecting the app and retires
+/// its project, and Faber's clock and Surge's need not agree to the second.
+const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
+
+/// Keeps an external stream open while its token stays active and unexpired
+/// and its project stays live. The token is introspected again every
+/// introspection TTL, as a request with it would be; the stream ends before
+/// the token expires, and the app opens it again with a fresh one.
+struct StreamLiveness {
+    state: AppState,
+    caller: ExternalCaller,
+    project: Uuid,
+    every: Duration,
+    next: tokio::time::Instant,
+}
+
+impl StreamLiveness {
+    fn new(state: &AppState, caller: ExternalCaller, project: Uuid) -> Self {
+        let every = state.config.external.introspect_ttl;
+        let mut liveness = StreamLiveness {
+            state: state.clone(),
+            caller,
+            project,
+            every,
+            next: tokio::time::Instant::now(),
+        };
+        liveness.next = liveness.after(every);
+        liveness
+    }
+
+    fn after(&self, every: Duration) -> tokio::time::Instant {
+        (tokio::time::Instant::now() + every).min(self.caller.token.stream_deadline())
+    }
+}
+
+#[async_trait::async_trait]
+impl external_stream::Liveness for StreamLiveness {
+    fn next_check(&self) -> tokio::time::Instant {
+        self.next
+    }
+
+    async fn check(&mut self) -> Option<external_events::EndReason> {
+        use external_events::EndReason;
+        if let Some(reason) = self.caller.token.stream_check().await {
+            return Some(reason);
+        }
+        let claims = &self.caller.token.claims;
+        let live = async {
+            let mut conn = self.state.db.get().await?;
+            managed::live(&mut conn, self.caller.user.id, &claims.client_id).await
+        }
+        .await;
+        match live {
+            Ok(Some(found)) if found.id == self.project => {}
+            Ok(_) => return Some(EndReason::ProjectRetired),
+            // The database is asked again next time.
+            Err(error) => tracing::warn!(%error, "an external stream's project was not checked"),
+        }
+        // A stream is the app using its project, as a request is.
+        touch(&self.state, &self.caller.token, self.caller.user.id).await;
+        self.next = self.after(self.every);
+        None
+    }
+}
+
 /// `GET /external/v1/project`: the project this app manages for the user,
 /// made on the first call. The user never sees it; the app learns its id
 /// here and names it in every later call.
@@ -680,6 +806,39 @@ impl ExternalToken {
     /// a run.
     pub fn require_models_use(&self) -> Result<(), Response> {
         self.require_scope(MODELS_USE, "models_scope_required")
+    }
+
+    /// Refuses the token unless introspection answered it as active within
+    /// the TTL, asking again when it did not.
+    pub async fn still_active(&self) -> Result<(), Response> {
+        self.api.ensure_active(&self.token, &self.claims).await
+    }
+
+    /// Whether a stream opened with this token must end, as far as the
+    /// token goes: it is about to expire, or introspection no longer answers
+    /// it as active. An expiring token is never introspected, so the answer
+    /// for one is never mistaken for the user disconnecting the app. Fails
+    /// closed, as every request does: a token whose standing cannot be
+    /// checked does not keep a stream open, and the app reconnects.
+    pub async fn stream_check(&self) -> Option<external_events::EndReason> {
+        use external_events::EndReason;
+        if chrono::Utc::now().timestamp() >= self.claims.exp - EXPIRY_MARGIN.as_secs() as i64 {
+            return Some(EndReason::TokenExpired);
+        }
+        match self.still_active().await {
+            Ok(()) => None,
+            Err(refused) if refused.status() == StatusCode::UNAUTHORIZED => {
+                Some(EndReason::TokenInactive)
+            }
+            Err(_) => Some(EndReason::Unavailable),
+        }
+    }
+
+    /// When a stream opened with this token must end for its expiry.
+    fn stream_deadline(&self) -> tokio::time::Instant {
+        let left = self.claims.exp - chrono::Utc::now().timestamp();
+        let left = Duration::from_secs(left.max(0) as u64).saturating_sub(EXPIRY_MARGIN);
+        tokio::time::Instant::now() + left
     }
 
     /// Introspects the token again, ignoring any cached answer.
@@ -895,6 +1054,16 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
     }
 
     fn mint(issuer: &str, aud: &str, scope: &str, jti: &str) -> String {
+        mint_expiring(
+            issuer,
+            aud,
+            scope,
+            jti,
+            chrono::Utc::now().timestamp() + 600,
+        )
+    }
+
+    fn mint_expiring(issuer: &str, aud: &str, scope: &str, jti: &str, exp: i64) -> String {
         let now = chrono::Utc::now().timestamp();
         let mut header = Header::new(Algorithm::ES256);
         header.typ = Some("at+jwt".to_owned());
@@ -902,7 +1071,7 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
         let claims = json!({
             "iss": issuer, "sub": "00000000-0000-0000-0000-000000000001", "aud": aud,
             "client_id": "app_client", "scope": scope, "sid": "s", "jti": jti,
-            "iat": now, "exp": now + 600,
+            "iat": now, "exp": exp,
         });
         let key = {
             use base64::Engine as _;
@@ -1088,6 +1257,78 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
                 effort: Some("high".into())
             }
         );
+    }
+
+    /// A stream's token check: an expiring token ends the stream without
+    /// being introspected, so its answer cannot retire the project; an
+    /// inactive one ends it as inactive, and one Surge cannot be asked about
+    /// ends it too.
+    #[tokio::test]
+    async fn a_stream_ends_before_its_token_expires_and_when_it_turns_inactive() {
+        let surge = fake_surge().await;
+        let api = api(&surge.issuer);
+        let told = Arc::new(Told::default());
+        api.on_inactive(told.clone());
+        let token = |jti: &str, exp: i64| {
+            let raw = mint_expiring(&surge.issuer, RESOURCE, "projects:use", jti, exp);
+            let api = Arc::clone(&api);
+            async move {
+                let claims = api.server.verify(&raw).await.unwrap();
+                ExternalToken {
+                    claims,
+                    token: raw,
+                    api,
+                }
+            }
+        };
+        let now = chrono::Utc::now().timestamp();
+
+        let fresh = token("s1", now + 600).await;
+        assert_eq!(fresh.stream_check().await, None);
+        assert!(fresh.stream_deadline() > tokio::time::Instant::now() + Duration::from_secs(500));
+        let calls = surge.introspections.load(Ordering::SeqCst);
+
+        surge.active.store(false, Ordering::SeqCst);
+        let expiring = token("s2", now + 10).await;
+        assert!(expiring.stream_deadline() <= tokio::time::Instant::now());
+        assert_eq!(
+            expiring.stream_check().await,
+            Some(external_events::EndReason::TokenExpired)
+        );
+        assert_eq!(surge.introspections.load(Ordering::SeqCst), calls);
+        assert!(told.0.lock().unwrap().is_empty());
+
+        let revoked = token("s3", now + 600).await;
+        assert_eq!(
+            revoked.stream_check().await,
+            Some(external_events::EndReason::TokenInactive)
+        );
+        assert_eq!(told.0.lock().unwrap().len(), 1);
+
+        let unreachable = ExternalToken {
+            api: Arc::new(ExternalApi {
+                introspection_endpoint: OnceCell::new_with(Some("http://127.0.0.1:9/".to_owned())),
+                server: Arc::clone(&api.server),
+                issuer: api.issuer.clone(),
+                service_token: api.service_token.clone(),
+                http: api.http.clone(),
+                active: Cache::new(10),
+                on_inactive: std::sync::OnceLock::new(),
+                touched: Cache::new(10),
+            }),
+            ..token("s4", now + 600).await
+        };
+        assert_eq!(
+            unreachable.stream_check().await,
+            Some(external_events::EndReason::Unavailable)
+        );
+    }
+
+    /// Axum refuses conflicting routes when they are added, so building the
+    /// real router is the check that every route has a place.
+    #[test]
+    fn the_v1_routes_build() {
+        let _ = v1_routes();
     }
 
     #[test]

@@ -160,6 +160,42 @@ pub async fn send(
         .map_err(send_error)
 }
 
+/// Refuses `session` unless `binding` opened it. A subagent under one of
+/// the app's sessions is not one it opened: it is reached through its
+/// parent. An archived session is still the app's, and its stream still
+/// carries what its last runs say while they finish.
+// The derive expands each field as `field: field`, which clippy flags.
+#[allow(clippy::redundant_field_names)]
+pub async fn opened(
+    conn: &mut AsyncPgConnection,
+    binding: &BindingKey,
+    session: Uuid,
+) -> ApiResult<()> {
+    use diesel::OptionalExtension;
+    use diesel::sql_types::{Text, Uuid as SqlUuid};
+    use diesel_async::RunQueryDsl;
+
+    #[derive(diesel::QueryableByName)]
+    struct Found {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        #[allow(dead_code)]
+        one: i32,
+    }
+
+    let found: Option<Found> = diesel::sql_query(
+        "SELECT 1 AS one FROM binding_session \
+         WHERE session_id = $1 AND project_id = $2 AND plugin_type = $3",
+    )
+    .bind::<SqlUuid, _>(session)
+    .bind::<SqlUuid, _>(binding.project)
+    .bind::<Text, _>(&binding.plugin)
+    .get_result(conn)
+    .await
+    .optional()
+    .map_err(|err| AppError::db(err, "external_sessions.opened"))?;
+    found.map(|_| ()).ok_or(AppError::NotFound)
+}
+
 /// Archives `session`, which `binding` must have opened. Archiving one that
 /// is already archived succeeds and changes nothing.
 pub async fn archive(sessions: &Sessions, binding: &BindingKey, session: Uuid) -> ApiResult<()> {

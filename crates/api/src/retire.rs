@@ -351,6 +351,9 @@ async fn sweep_once(state: &AppState) {
         settings.retired_keep,
     )
     .await;
+    for project in &swept.retired {
+        state.external_streams.retired(*project);
+    }
     for session in &swept.sessions {
         state.plugins.session_deleted(*session).await;
     }
@@ -371,6 +374,7 @@ async fn sweep_once(state: &AppState) {
 pub struct OnDisconnect {
     db: DbPool,
     inbox: Arc<Inbox>,
+    streams: Arc<crate::external_stream::ExternalStreams>,
 }
 
 impl OnDisconnect {
@@ -378,6 +382,7 @@ impl OnDisconnect {
         OnDisconnect {
             db: state.db.clone(),
             inbox: Arc::clone(&state.inbox),
+            streams: Arc::clone(&state.external_streams),
         }
     }
 }
@@ -392,12 +397,14 @@ impl crate::external::OnInactive for OnDisconnect {
         if claims.client_id.trim().is_empty() {
             return;
         }
-        if let Err(error) = disconnected(&self.db, &self.inbox, identity, &claims.client_id).await {
-            tracing::warn!(
+        match disconnected(&self.db, &self.inbox, identity, &claims.client_id).await {
+            Ok(Some(project)) => self.streams.retired(project),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
                 %error,
                 client = %claims.client_id,
                 "a disconnected app's project was not retired; the next request tries again"
-            );
+            ),
         }
     }
 }

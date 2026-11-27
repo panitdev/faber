@@ -955,6 +955,8 @@ pub(crate) async fn launch_run(
     // cannot arrive before there is something there to reach.
     let sender = runner::open_run(&state.runs, launch.session_id);
     let interrupt = runner::open_interrupt(&state.interrupts, run_id);
+    // Before the first event, so an app's stream misses none of the run.
+    state.external_streams.run_opened(launch.session_id, &sender);
     for event in input_events {
         let _ = sender.send(event);
     }

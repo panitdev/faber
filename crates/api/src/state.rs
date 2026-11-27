@@ -66,6 +66,9 @@ pub struct AppState {
     pub inbox: Arc<crate::inbox::Inbox>,
     /// The runs an agent stopped with `agent__stop`, until each ends.
     pub agent_stops: crate::subagents::Stops,
+    /// The external API's open event streams, by managed project, and the
+    /// hook its tool calls are published through.
+    pub external_streams: Arc<crate::external_stream::ExternalStreams>,
 }
 
 /// Required by `surge::AuthSession`, which resolves the provider off the router state.
