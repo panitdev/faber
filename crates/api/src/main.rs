@@ -28,6 +28,7 @@ mod definitions;
 mod environments;
 mod error;
 mod external;
+mod external_sessions;
 mod inbox;
 mod integration;
 mod managed;

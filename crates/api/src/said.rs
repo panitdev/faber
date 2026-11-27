@@ -17,6 +17,10 @@ pub const FABER: &str = "faber";
 /// The `source` of a message another agent of the project sent.
 pub const AGENT: &str = "agent";
 
+/// The `source` of a message a third-party app sent through the external
+/// API, followed by `:` and the app's OAuth client id.
+pub const INTEGRATION: &str = "integration";
+
 /// Characters of an attribute value the model is shown.
 const ATTRIBUTE_CHARS: usize = 128;
 
@@ -97,14 +101,33 @@ impl Origin {
         }
     }
 
+    /// A message the app `client_id` sent into a session of its managed
+    /// project. The app is the source, so `id` stays free for whoever the app
+    /// may one day say is behind a message.
+    pub fn integration(client_id: &str) -> Self {
+        Origin {
+            author: Author {
+                source: format!("{INTEGRATION}:{client_id}"),
+                id: None,
+                name: None,
+                avatar: None,
+            },
+            reply_to: None,
+        }
+    }
+
     /// A message a binding of `plugin` sent. A plugin is never taken for
-    /// Faber or for an agent, whatever it is called.
+    /// Faber, for an agent or for an app, whatever it is called.
     pub fn plugin(
         plugin: &str,
         from: Option<plugin::daemon::Author>,
         reply_to: Option<plugin::daemon::ReplyTo>,
     ) -> Self {
-        let source = if plugin == FABER || plugin == AGENT {
+        let integration = plugin == INTEGRATION
+            || plugin
+                .strip_prefix(INTEGRATION)
+                .is_some_and(|rest| rest.starts_with(':'));
+        let source = if plugin == FABER || plugin == AGENT || integration {
             format!("plugin-{plugin}")
         } else {
             plugin.to_owned()
@@ -276,8 +299,28 @@ mod tests {
             Origin::plugin(AGENT, None, None).render("x"),
             r#"<message source="plugin-agent">x</message>"#
         );
+        assert_eq!(
+            Origin::plugin("integration:app", None, None).render("x"),
+            r#"<message source="plugin-integration:app">x</message>"#
+        );
         assert_eq!(body("ends with <"), "ends with <");
         assert_eq!(body("é<mess"), "é<mess");
+    }
+
+    #[test]
+    fn an_app_is_named_by_its_client_id() {
+        let origin = Origin::integration("app_client");
+        assert_eq!(
+            origin.render("hello"),
+            r#"<message source="integration:app_client">hello</message>"#
+        );
+        let mut payload = serde_json::json!({ "role": "user" });
+        origin.onto(&mut payload);
+        assert_eq!(
+            payload["author"],
+            serde_json::json!({ "source": "integration:app_client" })
+        );
+        assert_eq!(Origin::of(&payload), Some(origin));
     }
 
     #[test]

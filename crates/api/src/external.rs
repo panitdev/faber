@@ -29,7 +29,7 @@ use axum::{
     extract::{FromRequestParts, Path, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{delete, get, post, put},
 };
 use moka::future::Cache;
 use serde::Deserialize;
@@ -41,8 +41,8 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    auth::SurgeIdentity, config::ExternalSettings, integration, managed, model_choice,
-    models::user::User, state::AppState,
+    auth::SurgeIdentity, config::ExternalSettings, error::AppError, external_sessions, integration,
+    managed, model_choice, models::user::User, plugins::daemon::BindingKey, state::AppState,
 };
 
 /// Everything on an app's managed project for this user.
@@ -294,6 +294,204 @@ pub fn v1_routes() -> Router<AppState> {
         .route("/project", get(project))
         .route("/models", get(models))
         .route("/projects/{id}/tools", put(put_tools))
+        .route("/projects/{id}/sessions", post(open_session))
+        .route("/projects/{id}/sessions/{sid}/messages", post(send_message))
+        .route("/projects/{id}/sessions/{sid}", delete(archive_session))
+}
+
+/// The body of `POST /external/v1/projects/{id}/sessions`. The key travels
+/// here, never in a path, because it may hold `/`, `?`, `#` and spaces.
+#[derive(Deserialize)]
+struct OpenSession {
+    key: String,
+    /// Sent into the session once it is open, starting a run. Needs
+    /// `models:use` and `model`.
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+/// The body of `POST …/sessions/{sid}/messages`.
+#[derive(Deserialize)]
+struct SendMessage {
+    message: String,
+    #[serde(default)]
+    dedupe_id: Option<String>,
+    #[serde(flatten)]
+    model: model_choice::ModelChoice,
+}
+
+fn model_required() -> AppError {
+    AppError::Coded {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        code: "model_required",
+        message: "a message starts a run, which needs a `model` from GET /external/v1/models"
+            .to_owned(),
+        details: None,
+    }
+}
+
+/// The integration binding of `project` for this caller: their live managed
+/// project for this app, or a 404.
+async fn caller_binding(
+    state: &AppState,
+    caller: &ExternalCaller,
+    project: Uuid,
+) -> Result<BindingKey, AppError> {
+    let mut conn = state.db.get().await?;
+    external_sessions::binding(
+        &mut conn,
+        caller.user.id,
+        &caller.token.claims.client_id,
+        project,
+    )
+    .await
+}
+
+/// The model a run is to use, checked against the user's models and
+/// resolved with its credential, so a bad choice is refused before anything
+/// is written.
+async fn chosen(
+    state: &AppState,
+    caller: &ExternalCaller,
+    choice: &model_choice::ModelChoice,
+) -> Result<model_choice::Chosen, AppError> {
+    let resolved = model_choice::resolve(state, caller.user.id, choice).await?;
+    Ok(model_choice::Chosen {
+        alias: resolved.alias,
+        thinking: resolved.thinking,
+    })
+}
+
+/// The run opening a session starts, if its body has a message: the message
+/// and the model it names. A message starts a run, which spends the user's
+/// models, so a token without `models:use` is refused before anything about
+/// the body is; then a message without a model is.
+fn first_run<'a>(
+    token: &ExternalToken,
+    body: &'a OpenSession,
+) -> Result<Option<(&'a str, model_choice::ModelChoice)>, Response> {
+    let Some(message) = &body.message else {
+        return Ok(None);
+    };
+    token.require_models_use()?;
+    let model = body
+        .model
+        .clone()
+        .ok_or_else(|| model_required().into_response())?;
+    Ok(Some((
+        message.as_str(),
+        model_choice::ModelChoice {
+            model,
+            effort: body.effort.clone(),
+        },
+    )))
+}
+
+/// `POST /external/v1/projects/{id}/sessions`: get-or-create the session the
+/// key names, answering its id and whether this call made it. With a
+/// `message`, the message is then sent as `POST …/messages` would send it,
+/// on every call: an app that may retry should open without one and send it
+/// with a dedupe id.
+async fn open_session(
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+    Path(project): Path<Uuid>,
+    Json(body): Json<OpenSession>,
+) -> Response {
+    let result = async {
+        let first = first_run(&caller.token, &body)?;
+        let binding = caller_binding(&state, &caller, project)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let first = match first {
+            None => None,
+            Some((message, choice)) => {
+                let model = chosen(&state, &caller, &choice)
+                    .await
+                    .map_err(IntoResponse::into_response)?;
+                Some((message, model))
+            }
+        };
+        // Opening a session is a moment a stale answer must not decide: a
+        // user who just disconnected the app gets no new session for it.
+        caller.token.ensure_active_now().await?;
+        let sessions = &state.plugins.daemon_sessions;
+        let opened = external_sessions::open(sessions, &binding, &body.key)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if let Some((message, model)) = first {
+            let session: Uuid = opened.id.parse().map_err(|error| {
+                AppError::internal("external.open_session.id", error).into_response()
+            })?;
+            external_sessions::send(sessions, &binding, session, message, None, &model)
+                .await
+                .map_err(IntoResponse::into_response)?;
+        }
+        Ok::<_, Response>(
+            Json(json!({ "id": opened.id, "created": opened.created })).into_response(),
+        )
+    }
+    .await;
+    result.unwrap_or_else(|response| response)
+}
+
+/// `POST …/sessions/{sid}/messages`: accepts a message for a session this
+/// app opened, answering once it is durably written. A `dedupe_id` already
+/// sent to this session answers the same and changes nothing. The run uses
+/// the model the message names.
+async fn send_message(
+    _scope: ModelsUse,
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+    Path((project, session)): Path<(Uuid, Uuid)>,
+    Json(body): Json<SendMessage>,
+) -> Response {
+    let result = async {
+        let binding = caller_binding(&state, &caller, project).await?;
+        let model = chosen(&state, &caller, &body.model).await?;
+        let accepted = external_sessions::send(
+            &state.plugins.daemon_sessions,
+            &binding,
+            session,
+            &body.message,
+            body.dedupe_id.as_deref(),
+            &model,
+        )
+        .await?;
+        Ok::<_, AppError>(accepted)
+    }
+    .await;
+    match result {
+        Ok(accepted) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "duplicate": !accepted })),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `DELETE …/sessions/{sid}`: archives a session this app opened. Soft, and
+/// idempotent: archiving an archived session answers the same. Opening its
+/// key again makes a new session.
+async fn archive_session(
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+    Path((project, session)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let result = async {
+        let binding = caller_binding(&state, &caller, project).await?;
+        external_sessions::archive(&state.plugins.daemon_sessions, &binding, session).await
+    }
+    .await;
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 /// `GET /external/v1/project`: the project this app manages for the user,
@@ -440,6 +638,12 @@ impl ExternalToken {
         }
     }
 
+    /// A 403 unless the token carries `models:use`, for anything that starts
+    /// a run.
+    pub fn require_models_use(&self) -> Result<(), Response> {
+        self.require_scope(MODELS_USE, "models_scope_required")
+    }
+
     /// Introspects the token again, ignoring any cached answer.
     pub async fn ensure_active_now(&self) -> Result<(), Response> {
         self.api.ensure_active_now(&self.token, &self.claims).await
@@ -477,7 +681,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ModelsUse {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let token = ExternalToken::from_request_parts(parts, state).await?;
-        token.require_scope(MODELS_USE, "models_scope_required")?;
+        token.require_models_use()?;
         Ok(ModelsUse(token))
     }
 }
@@ -764,6 +968,78 @@ g1utuTipYWBty/q/A3aWu2kwYz2m16YzaEjJhtdjQvxo+KnSeG6aC2NA
         let wide = mint(&surge.issuer, RESOURCE, "projects:use models:use", "m2");
         let response = call(&app, "/external/v1/run", &[bearer_header(&wide)]).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    async fn body_of(response: Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Opening a session starts a run only with a message, and only then
+    /// needs `models:use` and a model.
+    #[tokio::test]
+    async fn opening_with_a_message_wants_models_use_and_a_model() {
+        let surge = fake_surge().await;
+        let api = api(&surge.issuer);
+        let token = |scope: &str, jti: &str| {
+            let raw = mint(&surge.issuer, RESOURCE, scope, jti);
+            let api = Arc::clone(&api);
+            async move {
+                let claims = api.server.verify(&raw).await.unwrap();
+                ExternalToken {
+                    claims,
+                    token: raw,
+                    api,
+                }
+            }
+        };
+        let narrow = token("projects:use", "o1").await;
+        let wide = token("projects:use models:use", "o2").await;
+        let body =
+            |value: serde_json::Value| -> OpenSession { serde_json::from_value(value).unwrap() };
+
+        let bare = body(json!({ "key": "chat/1" }));
+        assert!(first_run(&narrow, &bare).unwrap().is_none());
+
+        let unnamed = body(json!({ "key": "chat/1", "message": "hi" }));
+        let refused = first_run(&narrow, &unnamed).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(challenge(&refused).contains("error=\"insufficient_scope\""));
+        assert_eq!(body_of(refused).await["error"], "models_scope_required");
+
+        let refused = first_run(&wide, &unnamed).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body_of(refused).await["code"], "model_required");
+
+        let named =
+            body(json!({ "key": "chat/1", "message": "hi", "model": "fast", "effort": "high" }));
+        let refused = first_run(&narrow, &named).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let (message, choice) = first_run(&wide, &named).unwrap().unwrap();
+        assert_eq!(message, "hi");
+        assert_eq!(
+            choice,
+            model_choice::ModelChoice {
+                model: "fast".into(),
+                effort: Some("high".into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_message_body_names_its_model_inline() {
+        let parsed: SendMessage = serde_json::from_value(
+            json!({ "message": "hi", "dedupe_id": "m1", "model": "fast", "effort": "low" }),
+        )
+        .unwrap();
+        assert_eq!(parsed.message, "hi");
+        assert_eq!(parsed.dedupe_id.as_deref(), Some("m1"));
+        assert_eq!(parsed.model.model, "fast");
+        assert_eq!(parsed.model.effort.as_deref(), Some("low"));
+        // A message always starts a run, so it always names a model.
+        assert!(serde_json::from_value::<SendMessage>(json!({ "message": "hi" })).is_err());
     }
 
     #[tokio::test]

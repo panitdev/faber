@@ -29,7 +29,6 @@ use crate::{
 /// The model a request names for the run it starts. Meant to be embedded in
 /// the bodies of the routes that start runs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[allow(dead_code)]
 pub struct ModelChoice {
     /// One of the user's model aliases, as `GET /external/v1/models` lists
     /// them.
@@ -58,17 +57,19 @@ pub struct ExternalModel {
 /// A choice that holds: the alias as stored, and the thinking selection the
 /// run carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct Chosen {
     pub alias: String,
     pub thinking: Option<ThinkingSelection>,
 }
 
 /// What the run launcher needs for a choice.
-#[allow(dead_code)]
 pub struct ResolvedChoice {
     /// The alias as stored, for remembering on the session.
     pub alias: String,
+    /// The external API only checks that this resolves, so that a model whose
+    /// credential is gone is refused before anything is written; its runs
+    /// start later, from the session's inbox, and resolve the alias again.
+    #[allow(dead_code)]
     pub resolved: crate::resolve::ResolvedModel,
     pub thinking: Option<ThinkingSelection>,
 }
@@ -154,7 +155,6 @@ fn invalid_effort(message: String) -> AppError {
 /// the model's default, as a session's remembered selection is. A remembered
 /// selection can outlive the model it was made against; this one is named on
 /// the request, against a listing that said what the model takes.
-#[allow(dead_code)]
 pub async fn check(
     conn: &mut AsyncPgConnection,
     user: Uuid,
@@ -211,7 +211,6 @@ pub async fn check(
 }
 
 /// [`check`], then the model resolved with its credential, ready for a run.
-#[allow(dead_code)]
 pub async fn resolve(
     state: &crate::state::AppState,
     user: Uuid,

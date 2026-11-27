@@ -6,6 +6,12 @@
 //! reaches it. Its runs use the owner's model and credentials: the model the
 //! owner picked for the binding, stored on the binding row.
 //!
+//! A managed project (one a third-party app holds for the user) is the
+//! exception. Its sessions go in the project's own `managed` workspace, which
+//! has no members, so no user route reaches them; and its runs use the model
+//! the app named with the message, remembered on the session, since the app
+//! picks the model per run and its binding names none.
+//!
 //! The two steps a crash must not split happen in one transaction each:
 //! creating a session and recording its key (`binding_session`), and
 //! accepting a message and recording its dedupe id. What a binding sends
@@ -283,6 +289,40 @@ async fn ownership(
     })
 }
 
+/// The workspace a binding's new session in `project` goes in: the owner's
+/// personal one, or a managed project's own. A managed project without its
+/// workspace is refused rather than placed in the owner's: that would show
+/// the user a session they must never see.
+async fn workspace_for(
+    conn: &mut AsyncPgConnection,
+    project: Uuid,
+) -> Result<Uuid, Failed<SessionError>> {
+    use crate::schema::{project, workspace};
+    use diesel::{ExpressionMethods, QueryDsl};
+    let found: Option<(Uuid, Option<String>)> = project::table
+        .filter(project::id.eq(project))
+        .select((project::owner_id, project::managed_by_client))
+        .first(conn)
+        .await
+        .optional()?;
+    let (owner, managed_by) = found.ok_or(Failed::Answer(SessionError::Gone))?;
+    if managed_by.is_none() {
+        return Ok(crate::access::personal_workspace(conn, owner).await?.id);
+    }
+    let managed: Option<Uuid> = workspace::table
+        .filter(workspace::project_id.eq(project))
+        .filter(workspace::kind.eq(crate::managed::WORKSPACE_KIND))
+        .select(workspace::id)
+        .first(conn)
+        .await
+        .optional()?;
+    managed.ok_or_else(|| {
+        Failed::Db(format!(
+            "managed project {project} has no managed workspace"
+        ))
+    })
+}
+
 fn title_of(title: Option<&str>) -> Option<String> {
     let title = title?.trim();
     if title.is_empty() {
@@ -478,6 +518,8 @@ impl Sessions {
 
     /// Get-or-create by key. One transaction: a crash cannot leave a session
     /// without its key, and two opens of one key cannot make two sessions.
+    /// The session goes in the owner's personal workspace, or, in a managed
+    /// project, in that project's memberless workspace.
     pub async fn open(
         &self,
         binding: &BindingKey,
@@ -558,22 +600,14 @@ impl Sessions {
                         return Err(Failed::Answer(SessionError::Limit));
                     }
 
-                    use crate::schema::{project, session, thread};
-                    use diesel::{ExpressionMethods, QueryDsl};
-                    let owner: Option<Uuid> = project::table
-                        .filter(project::id.eq(binding.project))
-                        .select(project::owner_id)
-                        .first(conn)
-                        .await
-                        .optional()?;
-                    let owner = owner.ok_or(Failed::Answer(SessionError::Gone))?;
-                    let workspace = crate::access::personal_workspace(conn, owner).await?;
+                    use crate::schema::{session, thread};
+                    let workspace = workspace_for(conn, binding.project).await?;
                     let id = Uuid::now_v7();
                     let now = crate::models::now_epoch();
                     diesel::insert_into(session::table)
                         .values(crate::models::session::NewSession {
                             id,
-                            workspace_id: workspace.id,
+                            workspace_id: workspace,
                             title: title.as_deref(),
                             created_at: now,
                             project_id: Some(binding.project),
@@ -625,6 +659,37 @@ impl Sessions {
         let envelope = envelope.into();
         check_send(&envelope, dedupe)?;
         let session: Uuid = session.parse().map_err(|_| SendError::NotFound)?;
+        let said = Said {
+            text: envelope.message.text(),
+            origin: Origin::plugin(&binding.plugin, envelope.from, envelope.reply_to),
+        };
+        let dedupe = dedupe.map(|id| Dedupe {
+            scope: inbox::PLUGIN,
+            id,
+        });
+        self.deliver(binding, session, said, dedupe, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Sessions::send`] for a sender that says who it is itself and names
+    /// the model the run is to use, as a third-party app does: `said` is
+    /// accepted as given, under `dedupe`, and `run_as` (an alias and a stored
+    /// thinking selection) is remembered on the session in the same
+    /// transaction, so the run this message starts, or the next one if a run
+    /// is under way, uses it. A run that takes several waiting messages uses
+    /// the model the latest of them named. A replayed dedupe id changes
+    /// nothing, the model included. Returns `false` for a replay.
+    ///
+    /// The caller has already checked the message as [`check_send`] does.
+    pub async fn deliver(
+        &self,
+        binding: &BindingKey,
+        session: Uuid,
+        said: Said,
+        dedupe: Option<Dedupe<'_>>,
+        run_as: Option<(&str, Option<&str>)>,
+    ) -> Result<bool, SendError> {
         let mut conn = self.db.get().await.map_err(|error| {
             logged(error);
             SendError::Unavailable
@@ -642,14 +707,6 @@ impl Sessions {
             .ok_or(SendError::Busy)?;
         let rate = binding.clone();
         let binding = binding.clone();
-        let said = Said {
-            text: envelope.message.text(),
-            origin: Origin::plugin(&binding.plugin, envelope.from, envelope.reply_to),
-        };
-        let dedupe = dedupe.map(|id| Dedupe {
-            scope: inbox::PLUGIN,
-            id,
-        });
         let inbox = &self.inbox;
         let accepted = conn
             .transaction::<bool, Failed<SendError>, _>(move |conn| {
@@ -667,16 +724,29 @@ impl Sessions {
                     }
                     // A refusal rolls the dedupe id back too: a refused
                     // message was never seen.
-                    inbox
-                        .accept(conn, session, &said, dedupe)
-                        .await?
-                        .map_err(|refused| {
-                            Failed::Answer(match refused {
-                                Refused::Missing => SendError::NotFound,
-                                Refused::Closed => SendError::Archived,
-                                Refused::Full => SendError::Busy,
-                            })
-                        })
+                    let accepted =
+                        inbox
+                            .accept(conn, session, &said, dedupe)
+                            .await?
+                            .map_err(|refused| {
+                                Failed::Answer(match refused {
+                                    Refused::Missing => SendError::NotFound,
+                                    Refused::Closed => SendError::Archived,
+                                    Refused::Full => SendError::Busy,
+                                })
+                            })?;
+                    if accepted && let Some((alias, thinking)) = run_as {
+                        diesel::sql_query(
+                            "UPDATE session SET model_alias = $2, thinking_effort = $3 \
+                             WHERE id = $1",
+                        )
+                        .bind::<SqlUuid, _>(session)
+                        .bind::<Text, _>(alias)
+                        .bind::<diesel::sql_types::Nullable<Text>, _>(thinking)
+                        .execute(conn)
+                        .await?;
+                    }
+                    Ok(accepted)
                 }
                 .scope_boxed()
             })
@@ -686,10 +756,11 @@ impl Sessions {
         if !matches!(accepted, Ok(true)) {
             self.give_back(&rate, taken);
         }
-        if accepted? {
+        let accepted = accepted?;
+        if accepted {
             self.inbox.kick(session).await;
         }
-        Ok(())
+        Ok(accepted)
     }
 
     /// Soft and idempotent: the session is closed, as the owner closes one,

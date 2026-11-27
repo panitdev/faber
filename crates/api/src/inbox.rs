@@ -28,6 +28,10 @@ use crate::said::{Author, Origin};
 /// The dedupe scope of messages a plugin's binding sends.
 pub const PLUGIN: &str = "plugin";
 
+/// The dedupe scope of messages a third-party app sends through the external
+/// API, kept apart from any plugin's.
+pub const INTEGRATION: &str = "integration";
+
 /// One waiting message, as its run takes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Said {
@@ -215,6 +219,9 @@ mod rows {
         pub binding_model: Option<String>,
         #[diesel(sql_type = Nullable<Text>)]
         pub binding_thinking: Option<String>,
+        /// The app that manages the session's project, if one does.
+        #[diesel(sql_type = Nullable<Text>)]
+        pub managed_by_client: Option<String>,
     }
 }
 
@@ -647,9 +654,38 @@ impl RunInbox {
     }
 }
 
-/// The host's [`Launcher`]: a run as the session's owner would start one. A
-/// session a binding opened runs on the model the owner picked for that
-/// binding; any other runs on the model the session itself remembers.
+/// The model, and the stored thinking selection, a run of the session
+/// `runs_as` describes uses. A session a binding opened runs on the model
+/// the owner picked for that binding, except in a managed project: there the
+/// app names the model with each message, and it is remembered on the
+/// session. Any other session runs on the model it remembers.
+fn run_model(runs_as: rows::RunsAs) -> Result<(String, Option<String>), &'static str> {
+    if runs_as.managed_by_client.is_some() {
+        return Ok((
+            runs_as
+                .model_alias
+                .ok_or("the app named no model for this session")?,
+            runs_as.thinking_effort,
+        ));
+    }
+    match runs_as.plugin_type {
+        Some(_) => Ok((
+            runs_as
+                .binding_model
+                .ok_or("the owner has not picked a model for this binding")?,
+            runs_as.binding_thinking,
+        )),
+        None => Ok((
+            runs_as
+                .model_alias
+                .ok_or("no model has been picked for this session")?,
+            runs_as.thinking_effort,
+        )),
+    }
+}
+
+/// The host's [`Launcher`]: a run as the session's owner would start one, on
+/// the model [`run_model`] picks.
 pub struct StateLauncher(pub crate::state::AppState);
 
 #[async_trait]
@@ -663,7 +699,8 @@ impl Launcher for StateLauncher {
         let mut conn = state.db.get().await.map_err(|error| error.to_string())?;
         let runs_as: rows::RunsAs = diesel::sql_query(
             "SELECT p.owner_id, s.model_alias, s.thinking_effort, b.plugin_type, \
-                    pb.model_alias AS binding_model, pb.thinking_effort AS binding_thinking \
+                    pb.model_alias AS binding_model, pb.thinking_effort AS binding_thinking, \
+                    p.managed_by_client \
              FROM session s JOIN project p ON p.id = s.project_id \
              LEFT JOIN binding_session b ON b.session_id = s.id \
              LEFT JOIN project_binding pb \
@@ -674,21 +711,9 @@ impl Launcher for StateLauncher {
         .get_result(&mut conn)
         .await
         .map_err(|error| format!("the session is not in a project: {error}"))?;
-        let (model, thinking) = match runs_as.plugin_type {
-            Some(_) => (
-                runs_as
-                    .binding_model
-                    .ok_or("the owner has not picked a model for this binding")?,
-                runs_as.binding_thinking,
-            ),
-            None => (
-                runs_as
-                    .model_alias
-                    .ok_or("no model has been picked for this session")?,
-                runs_as.thinking_effort,
-            ),
-        };
-        let resolved = crate::resolve::resolve_model(state, runs_as.owner_id, &model)
+        let owner = runs_as.owner_id;
+        let (model, thinking) = run_model(runs_as)?;
+        let resolved = crate::resolve::resolve_model(state, owner, &model)
             .await
             .map_err(|error| format!("model `{model}`: {error}"))?;
         let thinking = crate::models::thinking::ThinkingSelection::from_stored(thinking.as_deref());
@@ -707,7 +732,7 @@ impl Launcher for StateLauncher {
             crate::routes::sessions::Launch {
                 session_id: session,
                 thread_id: thread,
-                user_id: runs_as.owner_id,
+                user_id: owner,
                 resolved,
                 thinking,
                 input,
@@ -806,6 +831,36 @@ mod tests {
     }
 
     const AGENT: &str = "agent";
+
+    fn runs_as(plugin: Option<&str>, managed: Option<&str>) -> rows::RunsAs {
+        rows::RunsAs {
+            owner_id: Uuid::nil(),
+            model_alias: Some("session-model".into()),
+            thinking_effort: Some("high".into()),
+            plugin_type: plugin.map(str::to_owned),
+            binding_model: Some("binding-model".into()),
+            binding_thinking: None,
+            managed_by_client: managed.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_run_uses_the_binding_s_model_except_in_a_managed_project() {
+        let session = Ok(("session-model".to_owned(), Some("high".to_owned())));
+        assert_eq!(run_model(runs_as(None, None)), session);
+        assert_eq!(
+            run_model(runs_as(Some("discord"), None)),
+            Ok(("binding-model".to_owned(), None))
+        );
+        // The app named the model with its message; the binding names none.
+        assert_eq!(
+            run_model(runs_as(Some("integration:app"), Some("app"))),
+            session
+        );
+        let mut unnamed = runs_as(Some("integration:app"), Some("app"));
+        unnamed.model_alias = None;
+        assert!(run_model(unnamed).is_err());
+    }
 
     #[tokio::test]
     #[ignore = "needs the database: set DATABASE_URL"]
