@@ -235,29 +235,7 @@ impl Manifest {
             }
         }
 
-        let mut names = BTreeSet::new();
-        for (index, tool) in self.tools.iter().enumerate() {
-            let field = format!("tools[{index}].name");
-            if !names.insert(tool.name.as_str()) {
-                found.push(error(&field, format!("`{}` is declared twice", tool.name)));
-            }
-            if let Err(message) = check_tool_name(&tool.name) {
-                found.push(error(&field, message));
-            }
-            let sent = tool_name(&self.id, &tool.name);
-            if sent.len() > MAX_TOOL_NAME {
-                found.push(error(
-                    &field,
-                    format!("`{sent}` is longer than {MAX_TOOL_NAME} characters"),
-                ));
-            }
-            if !tool.input_schema.is_object() {
-                found.push(error(
-                    format!("tools[{index}].input_schema"),
-                    "is not a JSON Schema object",
-                ));
-            }
-        }
+        found.extend(check_tools(&self.id, &self.tools));
 
         if self.config.version == 0 {
             found.push(error("config.version", "must be a positive integer"));
@@ -279,6 +257,39 @@ impl Manifest {
     pub fn tool(&self, name: &str) -> Option<&ToolDefinition> {
         self.tools.iter().find(|tool| tool.name == name)
     }
+}
+
+/// The rules for a list of tools declared by the plugin `plugin`: names are
+/// unique and well formed, the name the model sees fits [`MAX_TOOL_NAME`],
+/// and every input schema is a JSON Schema object. Fields are reported as
+/// `tools[index].…`. Shared by manifests and by any other source of tools
+/// that must obey the same rules.
+pub fn check_tools(plugin: &str, tools: &[ToolDefinition]) -> Vec<ManifestError> {
+    let mut found = Vec::new();
+    let mut names = BTreeSet::new();
+    for (index, tool) in tools.iter().enumerate() {
+        let field = format!("tools[{index}].name");
+        if !names.insert(tool.name.as_str()) {
+            found.push(error(&field, format!("`{}` is declared twice", tool.name)));
+        }
+        if let Err(message) = check_tool_name(&tool.name) {
+            found.push(error(&field, message));
+        }
+        let sent = tool_name(plugin, &tool.name);
+        if sent.len() > MAX_TOOL_NAME {
+            found.push(error(
+                &field,
+                format!("`{sent}` is longer than {MAX_TOOL_NAME} characters"),
+            ));
+        }
+        if !tool.input_schema.is_object() {
+            found.push(error(
+                format!("tools[{index}].input_schema"),
+                "is not a JSON Schema object",
+            ));
+        }
+    }
+    found
 }
 
 /// The name a tool is sent to the model as.

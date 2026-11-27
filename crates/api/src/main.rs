@@ -29,6 +29,7 @@ mod environments;
 mod error;
 mod external;
 mod inbox;
+mod integration;
 mod managed;
 mod models;
 mod plugins;

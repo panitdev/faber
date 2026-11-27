@@ -26,10 +26,10 @@ use std::time::Duration;
 
 use axum::{
     Extension, Json, Router,
-    extract::{FromRequestParts, State},
+    extract::{FromRequestParts, Path, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, put},
 };
 use moka::future::Cache;
 use serde::Deserialize;
@@ -41,7 +41,8 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    auth::SurgeIdentity, config::ExternalSettings, managed, models::user::User, state::AppState,
+    auth::SurgeIdentity, config::ExternalSettings, integration, managed, models::user::User,
+    state::AppState,
 };
 
 /// Everything on an app's managed project for this user.
@@ -286,7 +287,9 @@ fn misconfigured() -> Response {
 
 /// The routes under `/external/v1`. Every one of them is behind the guard.
 pub fn v1_routes() -> Router<AppState> {
-    Router::new().route("/project", get(project))
+    Router::new()
+        .route("/project", get(project))
+        .route("/projects/{id}/tools", put(put_tools))
 }
 
 /// `GET /external/v1/project`: the project this app manages for the user,
@@ -296,6 +299,32 @@ async fn project(State(state): State<AppState>, caller: ExternalCaller) -> Respo
     match managed_project(&state, &caller).await {
         Ok(found) => Json(json!({ "id": found.id })).into_response(),
         Err(response) => response,
+    }
+}
+
+/// `PUT /external/v1/projects/{id}/tools`: replaces the app's toolset with
+/// the JSON array in the body. Only the app's own managed project for this
+/// user answers; any other id is a 404. A session takes the new tools at its
+/// next run, never during one.
+async fn put_tools(
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+    Path(project): Path<Uuid>,
+    Json(tools): Json<Vec<integration::IntegrationTool>>,
+) -> Response {
+    let client_id = caller.token.claims.client_id.as_str();
+    let result = async {
+        let mut conn = state.db.get().await?;
+        integration::replace_tools(&mut conn, caller.user.id, client_id, project, &tools).await
+    }
+    .await;
+    match result {
+        Ok(replaced) => Json(json!({
+            "version": replaced.version,
+            "changed": replaced.changed,
+        }))
+        .into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
