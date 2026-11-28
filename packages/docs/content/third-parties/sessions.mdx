@@ -18,6 +18,7 @@ points to.
 | `message` | Optional. The first message to send after opening the session   |
 | `model`   | Required when `message` is present. An alias from `GET /models` |
 | `effort`  | Optional. A reasoning effort the `model` accepts                |
+| `mcp`     | Optional. Your [MCP server](/docs/third-parties/mcp-tools)      |
 
 ```bash
 curl -X POST https://faber.panit.dev/external/v1/projects/$PROJECT_ID/sessions \
@@ -74,6 +75,7 @@ Opening the same key again creates a new session.
 | `422`  | `invalid_key`       | The key is not 1–128 bytes of printable ASCII.                                   |
 | `422`  | `empty_message`     | The message is empty.                                                            |
 | `422`  | `message_too_large` | The message exceeds 8 KiB, or `dedupe_id` has an invalid format.                 |
+| `422`  | `invalid_mcp`       | The `url` or `token` in `mcp` is invalid.                                        |
 | `429`  | `session_limit`     | The app exceeded the number of active sessions it may hold.                      |
 | `429`  | `busy`              | The session has too many pending messages, or the per-minute limit was exceeded. |
 

@@ -22,26 +22,16 @@ curl -N https://faber.panit.dev/external/v1/projects/$PROJECT_ID/stream \
 
 ## 이벤트 타입
 
-| `type`        | 설명                                                            |
-| ------------- | --------------------------------------------------------------- |
-| `input`       | 실행을 시작한 입력 텍스트                                       |
-| `text_delta`  | 모델이 쓰는 중인 텍스트 조각                                    |
-| `message`     | 완료된 모델 메시지. `content`는 `text`/`tool_use` 블록의 배열   |
-| `tool_use`    | 에이전트가 도구를 사용하기 시작함. 정보성 이벤트                |
-| `tool_result` | 도구가 응답함. `name`과 `is_error`만 포함                       |
-| `run_end`     | 실행 종료. `outcome`은 `finished`, `failed`, `stopped` 중 하나  |
-| `tool_call`   | **앱이 답해야 하는** 도구 호출. `call_id`, `name`, `input` 포함 |
-| `lagged`      | 스트림이 뒤처져 이벤트를 건너뜀. `missed`는 놓친 개수           |
-| `stream_end`  | 스트림의 마지막 이벤트. `reason`으로 종료 이유를 알림           |
-
-```text
-event: tool_call
-data: {"v":1,"type":"tool_call","session_id":"...","call_id":"call_...","name":"search","input":{"q":"..."}}
-```
-
-`tool_call`은 [원격 도구](/docs/third-parties/remote-tools) 문서의 도구 결과
-경로로 답합니다. 프로젝트 스트림이 열려 있는 동안에만 앱이 연결된 것으로
-간주됩니다.
+| `type`        | 설명                                                           |
+| ------------- | -------------------------------------------------------------- |
+| `input`       | 실행을 시작한 입력 텍스트                                      |
+| `text_delta`  | 모델이 쓰는 중인 텍스트 조각                                   |
+| `message`     | 완료된 모델 메시지. `content`는 `text`/`tool_use` 블록의 배열  |
+| `tool_use`    | 에이전트가 도구를 사용하기 시작함. 정보성 이벤트               |
+| `tool_result` | 도구가 응답함. `name`과 `is_error`만 포함                      |
+| `run_end`     | 실행 종료. `outcome`은 `finished`, `failed`, `stopped` 중 하나 |
+| `lagged`      | 스트림이 뒤처져 이벤트를 건너뜀. `missed`는 놓친 개수          |
+| `stream_end`  | 스트림의 마지막 이벤트. `reason`으로 종료 이유를 알림          |
 
 ## 스트림 종료
 
@@ -56,5 +46,4 @@ data: {"v":1,"type":"tool_call","session_id":"...","call_id":"call_...","name":"
 
 스트림은 만료 직전에 스스로 끝납니다. 클라이언트는 `stream_end`를 받거나
 연결이 끊기면 다시 연결하고, `retry` 값 대신 짧은 백오프를 두는 편이
-좋습니다. `lagged`를 받으면 놓친 도구 호출은 앱이 답하지 않은 것으로
-처리된다는 점에 유의하세요.
+좋습니다.

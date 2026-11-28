@@ -11,12 +11,13 @@ description: 앱 프로젝트에서 세션을 열고, 이어가고, 메시지를
 `POST /external/v1/projects/{id}/sessions`는 `key`가 가리키는 세션을
 가져오거나 새로 만듭니다.
 
-| 필드      | 설명                                                |
-| --------- | --------------------------------------------------- |
-| `key`     | 세션을 식별하는 값. 1~128바이트의 출력 가능한 ASCII |
-| `message` | 선택. 세션을 연 뒤 보낼 첫 메시지                   |
-| `model`   | `message`가 있을 때 필수. `GET /models`의 별칭      |
-| `effort`  | 선택. `model`이 받는 사고 강도                      |
+| 필드      | 설명                                                 |
+| --------- | ---------------------------------------------------- |
+| `key`     | 세션을 식별하는 값. 1~128바이트의 출력 가능한 ASCII  |
+| `message` | 선택. 세션을 연 뒤 보낼 첫 메시지                    |
+| `model`   | `message`가 있을 때 필수. `GET /models`의 별칭       |
+| `effort`  | 선택. `model`이 받는 사고 강도                       |
+| `mcp`     | 선택. 앱의 [MCP 서버](/docs/third-parties/mcp-tools) |
 
 ```bash
 curl -X POST https://faber.panit.dev/external/v1/projects/$PROJECT_ID/sessions \
@@ -73,6 +74,7 @@ get-or-create이므로 재시도해도 안전합니다.
 | `422` | `invalid_key`       | 키가 1~128바이트의 출력 가능한 ASCII가 아닙니다.              |
 | `422` | `empty_message`     | 메시지가 비어 있습니다.                                       |
 | `422` | `message_too_large` | 메시지가 8 KiB를 넘거나 `dedupe_id` 형식이 잘못되었습니다.    |
+| `422` | `invalid_mcp`       | `mcp`의 `url`이나 `token`이 올바르지 않습니다.                |
 | `429` | `session_limit`     | 앱이 보유할 수 있는 활성 세션 수를 넘었습니다.                |
 | `429` | `busy`              | 세션에 대기 중인 메시지가 너무 많거나 분당 한도를 넘었습니다. |
 

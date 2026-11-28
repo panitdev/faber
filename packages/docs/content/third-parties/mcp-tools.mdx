@@ -1,0 +1,64 @@
+---
+title: MCP Tools
+description: Connect your app's MCP server to give the model your tools
+---
+
+<Callout title="Warning" type="warn">
+  This API is unstable and may be removed or replaced soon.
+</Callout>
+
+Serve your app's tools from an MCP server, and Faber calls them directly.
+
+## Connecting a server
+
+Pass `mcp` when [opening a session](/docs/third-parties/sessions).
+
+```bash
+curl -X POST https://faber.panit.dev/external/v1/projects/$PROJECT_ID/sessions \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "key": "ticket-123",
+    "mcp": {
+      "url": "https://app.example.com/mcp",
+      "token": "'"$MCP_TOKEN"'"
+    }
+  }'
+```
+
+| Field   | Description                                                       |
+| ------- | ----------------------------------------------------------------- |
+| `url`   | A streamable HTTP MCP server, up to 2048 bytes                    |
+| `token` | Sent as a bearer token. Up to 8 KiB of printable ASCII, no spaces |
+
+The URL must be a public `https` address. An invalid `url` or `token` returns
+`422` with the code `invalid_mcp`.
+
+A session has one connection. Passing `mcp` again replaces it from the next run,
+and omitting it keeps it.
+
+<Callout title="Renewing tokens">
+  Faber does not refresh the token. Before it expires, open the session again
+  with `mcp` and no `message`.
+</Callout>
+
+## Tools
+
+Faber lists the tools when a run starts. The model sees each one as
+`mcp__<name>`.
+
+A name can be up to 59 characters of letters, digits, `_`, and `-`, and cannot
+start with `_`. Tools with other names are skipped.
+
+## Results
+
+Results reach the model as text, truncated at 64 KiB. Images, audio, and binary
+resources are omitted.
+
+Connecting times out after 15 seconds, listing tools after 30, and each tool call
+after 60.
+
+<Callout title="Unreachable servers">
+  The run continues if your server cannot be reached when it starts. The model
+  sees the last listed tools, if any, but calls to them fail until the next run.
+</Callout>
