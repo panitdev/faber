@@ -20,7 +20,30 @@ function runtimeScript(): string {
   return `<script>window.__FABER_RUNTIME_CONFIG__=${config}</script>`
 }
 
+// The docs are a prerendered site in dist/docs: a page is a directory holding
+// index.html. A miss there is the docs' own 404 page, never the app shell.
+async function serveDocs(pathname: string): Promise<Response> {
+  const path = pathname.replace(/\/+$/, "")
+  const candidates = [`./dist${path}/index.html`, `./dist${path}`]
+  for (const candidate of candidates) {
+    const file = Bun.file(candidate)
+    if (await file.exists()) {
+      return new Response(file, {
+        headers: path.startsWith("/docs/assets/")
+          ? { "cache-control": "public, max-age=31536000, immutable" }
+          : {},
+      })
+    }
+  }
+  return new Response(Bun.file("./dist/docs/404.html"), {
+    status: 404,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  })
+}
+
 async function serve(pathname: string): Promise<Response> {
+  if (pathname === "/docs" || pathname.startsWith("/docs/")) return serveDocs(pathname)
+
   const file = Bun.file(`./dist${pathname}`)
 
   if (pathname !== "/" && pathname !== "/index.html" && (await file.exists())) {

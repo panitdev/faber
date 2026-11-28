@@ -7,4 +7,7 @@ node_modules
 packages/faber-ui/node_modules
 packages/faber-ui/dist
 packages/faber-ui/.env*
+packages/docs/node_modules
+packages/docs/dist
+packages/docs/.source
 internal-docs
