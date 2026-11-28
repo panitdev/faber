@@ -1,0 +1,184 @@
+---
+title: OAuth 앱 생성하기
+---
+
+import { AgentInstruction } from "@/components/agent-instruction";
+
+## OAuth 클라언트 생성하기
+
+Faber에 통합되는 앱을 만드려면 먼저 Panit Platform에서 OAuth 클라이언트를 등록해야합니다.
+
+[Panit Platform](https://platform.panit.dev/oauth-clients)에 로그인하세요.
+`OAuth clients` 화면에서 `Register client`를 누른 후 다음 필드를 설정합니다.
+
+| 필드             | 설명                                         |
+| ---------------- | -------------------------------------------- |
+| Application name | 생성할 앱의 이름                             |
+| Client type      | `Public•PKCE` (기본값임)                     |
+| Redirect URIs    | OAuth 플로우를 마치고 토큰을 처리할 앱의 URI |
+| Allowed scopes   | `projects:use models:use`                    |
+
+<Callout title="스코프에 대해">
+  현재 Faber는 외부자 모델을 지원하지 않으므로 `models:use` 스코프가
+  필수적입니다. 이 스코프를 설정하지 않으면 사용할 수 있는 모델이 없으므로
+  세션을 생성하거나 재개할 수 없습니다.
+</Callout>
+
+<AgentInstruction lang="ko">
+  Panit Platform은 제삼자 API 또는 에이전트용 MCP가 없으므로 앱을 생성하려면
+  유저에게 요청하세요. 명시적인 지시가 없는 경우 Platform 내부 API를 우회하려고
+  시도하지 마세요.
+</AgentInstruction>
+
+## OAuth 플로우
+
+PKCE 플로우를 사용합니다. Faber API는 여기서 Resource입니다.
+
+엔드포인트를 하드코딩하는 대신 공개 메타데이터에서 읽으세요.
+
+### 1. 엔드포인트 찾기
+
+```bash
+curl https://faber.panit.dev/.well-known/oauth-protected-resource/external
+```
+
+```json
+{
+  "resource": "https://faber.panit.dev/external",
+  "authorization_servers": ["https://auth.panit.dev"],
+  "scopes_supported": ["projects:use", "models:use"],
+  "bearer_methods_supported": ["header"]
+}
+```
+
+`authorization_servers`의 각 항목에서 권한 서버 메타데이터를 읽어
+`authorization_endpoint`와 `token_endpoint`를 얻습니다.
+
+```bash
+curl https://auth.panit.dev/.well-known/oauth-authorization-server
+```
+
+### 2. 인증 요청
+
+유저의 브라우저를 `authorization_endpoint`로 보냅니다.
+
+| 파라미터                | 값                                                  |
+| ----------------------- | --------------------------------------------------- |
+| `response_type`         | `code`                                              |
+| `client_id`             | 등록할 때 발급받은 클라이언트 ID                    |
+| `redirect_uri`          | 등록한 Redirect URI와 **정확히** 같은 값            |
+| `scope`                 | `projects:use models:use`                           |
+| `resource`              | `https://faber.panit.dev/external`                  |
+| `state`                 | 콜백에서 검증할 임의의 값                           |
+| `code_challenge`        | `code_verifier`의 SHA-256을 base64url로 인코딩한 값 |
+| `code_challenge_method` | `S256`                                              |
+
+```text
+https://auth.panit.dev/oauth2/authorize
+  ?response_type=code
+  &client_id=YOUR_CLIENT_ID
+  &redirect_uri=https%3A%2F%2Fapp.example.com%2Foauth%2Fcallback
+  &scope=projects%3Ause%20models%3Ause
+  &resource=https%3A%2F%2Ffaber.panit.dev%2Fexternal
+  &state=RANDOM_STATE
+  &code_challenge=CODE_CHALLENGE
+  &code_challenge_method=S256
+```
+
+<Callout title="resource와 PKCE">
+  `resource`는 리소스 지시자입니다. 토큰은 이 값에 묶이므로 없으면 Faber용
+  토큰이 발급되지 않습니다. PKCE는 `S256`만 허용되며, `plain`이나 생략은
+  거부됩니다. `code_verifier`는 요청마다 새로 만들고, 콜백까지 저장해 두세요.
+</Callout>
+
+유저가 앱을 처음 승인하는 경우 앱의 스코프(이 경우에서 projects:use와 models:use)와 대상 리소스에 대해 승인을 요청하는 consent가 표시됩니다.
+여기서 거부하면 `error=access_denied`와 함께 `redirect_uri`로 리디렉트됩니다.
+
+### 3. 콜백과 토큰 교환
+
+콜백의 `state`가 보낸 값과 같은지 확인한 뒤, `code`를 `token_endpoint`에서
+토큰으로 바꾸세요. PKCE 클라이언트이므로 `client_secret`은 없습니다.
+
+```bash
+curl -X POST https://auth.panit.dev/oauth2/token \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  -d 'grant_type=authorization_code' \
+  -d 'code=CODE' \
+  -d 'redirect_uri=https://app.example.com/oauth/callback' \
+  -d 'client_id=YOUR_CLIENT_ID' \
+  -d 'code_verifier=CODE_VERIFIER' \
+  -d 'resource=https://faber.panit.dev/external'
+```
+
+```json
+{
+  "access_token": "eyJ...",
+  "token_type": "Bearer",
+  "expires_in": 600,
+  "refresh_token": "aeg_rt_...",
+  "scope": "projects:use models:use"
+}
+```
+
+`resource`는 인증 요청과 같은 값이어야 하며, 생략해도 됩니다.
+
+<Callout title="토큰 수명">
+  액세스 토큰은 기본 10분 동안 유효합니다. `refresh_token`은 갱신할 때마다 새
+  값이 반환되므로 새로운 값을 저장하세요. `refresh_token`을 재사용하면 모든
+  토큰이 무효화되므로 주의하세요.
+</Callout>
+
+### 4. API 테스트하기
+
+```bash
+curl https://faber.panit.dev/external/v1/project \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+```json
+{ "id": "0190f0c2-..." }
+```
+
+이 프로젝트는 앱 전용 프로젝트입니다. 처음 호출할 때 만들어지고, 유저의
+프로젝트 목록에는 보이지 않습니다. 앱은 이 `id`를 이후 모든 호출에
+사용합니다.
+
+### 5. 토큰 갱신
+
+만료 전이나 `401`이 발생하면 갱신합니다.
+
+```bash
+curl -X POST https://auth.panit.dev/oauth2/token \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  -d 'grant_type=refresh_token' \
+  -d 'refresh_token=REFRESH_TOKEN' \
+  -d 'client_id=YOUR_CLIENT_ID' \
+  -d 'resource=https://faber.panit.dev/external'
+```
+
+## 인증 규칙
+
+- 모든 `/external/v1/*` 요청은 `Authorization: Bearer` 헤더의 OAuth 액세스
+  토큰만 받습니다. Faber가 내부적으로 사용하는 토큰과 `surge_session` 쿠키는 거부됩니다.
+- 액세스 토큰은 오프라인으로 서명과 만료가 검증되고, Faber는 주기적으로
+  인증 서버에 토큰이 아직 유효한지 확인합니다.
+- 유저가 계정 설정에서 앱 연결을 끊으면 토큰이 비활성화되고 앱 프로젝트가 삭제됩니다.
+  유저가 앱을 다시 승인하면 새로운 프로젝트가 생성됩니다.
+
+## 오류 처리
+
+오류 본문은 다음 형태입니다. `code`로 분기하세요.
+
+```json
+{ "error": "...", "code": "..." }
+```
+
+| 상태  | `code`                  | 의미                                                                  |
+| ----- | ----------------------- | --------------------------------------------------------------------- |
+| `401` | –                       | 토큰이 없거나, 만료되었거나, 유효하지 않거나, 연결이 끊겼습니다.      |
+| `403` | `models_scope_required` | `models:use` 없이 실행을 시작하려 했습니다. 두 스코프로 재동의하세요. |
+| `404` | –                       | 프로젝트나 세션이 없거나, 이 앱의 것이 아닙니다.                      |
+| `409` | `session_archived`      | 보관된 세션에 메시지를 보냈습니다. 키로 새 세션을 여세요.             |
+
+`401`을 받으면 토큰을 갱신해 재시도합니다.
+여전히 `401`인 경우 OAuth 연결이 해제되었으므로 OAuth 플로우를 다시 진행하도록 하세요.

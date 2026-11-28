@@ -1,0 +1,70 @@
+---
+title: Models
+description: List the models available to your app and choose one for a session
+---
+
+## List models
+
+`GET /external/v1/models` returns the user's model aliases and the reasoning
+efforts each alias accepts. The `models:use` scope is required.
+
+```bash
+curl https://faber.panit.dev/external/v1/models \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+```json
+{
+  "models": [
+    {
+      "alias": "fast",
+      "efforts": ["off", "on", "low", "medium", "high"],
+      "default_effort": "medium"
+    }
+  ]
+}
+```
+
+| Field            | Description                                                                 |
+| ---------------- | --------------------------------------------------------------------------- |
+| `alias`          | The model alias to name in a run                                            |
+| `efforts`        | Values you can pass as `effort`. Empty for models without reasoning control |
+| `default_effort` | The value applied when `effort` is omitted. `null` if the model sets none   |
+
+Apps only see aliases. The underlying provider, endpoint, and credentials of the
+model are not visible to third parties.
+
+## Choosing a model
+
+Every request that starts a run sends `model` along with an optional `effort`.
+If Faber cannot find the model, the session is not started.
+
+```json
+{
+  "model": "fast",
+  "effort": "high"
+}
+```
+
+If you omit `effort`, the model's default effort applies.
+
+<Callout title="Specify the model per request">
+  The model attaches to the message, not the session. You can use a different
+  model and effort for each message, even within the same session.
+</Callout>
+
+<Callout title="Watch for cache invalidation" type="warn">
+  Requesting a different model than the existing request mid-session will very
+  likely invalidate most of the cache. Frequent invalidation can sharply
+  increase the model costs billed to the user. Caching is managed by the model's
+  actual provider.
+</Callout>
+
+## Errors
+
+| Status | `code`                  | Meaning                                         |
+| ------ | ----------------------- | ----------------------------------------------- |
+| `403`  | `models_scope_required` | The token does not have the `models:use` scope. |
+| `422`  | `unknown_model`         | The user has no model with that alias.          |
+| `422`  | `invalid_effort`        | An `effort` value the model does not accept.    |
+| `422`  | `model_required`        | A message was sent without specifying `model`.  |

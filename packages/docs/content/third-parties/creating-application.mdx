@@ -1,0 +1,193 @@
+---
+title: Creating an OAuth App
+---
+
+import { AgentInstruction } from "@/components/agent-instruction";
+
+## Creating an OAuth client
+
+To build an app that integrates with Faber, you first need to register an OAuth client on the Panit Platform.
+
+Sign in to the [Panit Platform](https://platform.panit.dev/oauth-clients).
+On the `OAuth clients` screen, press `Register client` and set the following fields.
+
+| Field            | Description                                                        |
+| ---------------- | ------------------------------------------------------------------ |
+| Application name | The name of the app you are creating                               |
+| Client type      | `Public•PKCE` (the default)                                        |
+| Redirect URIs    | The URI of your app that handles the token after the OAuth flow    |
+| Allowed scopes   | `projects:use models:use`                                          |
+
+<Callout title="About scopes">
+  Faber does not currently support outsider models, so the `models:use` scope is
+  required. Without this scope there are no models available, and you cannot
+  create or resume sessions.
+</Callout>
+
+<AgentInstruction lang="en">
+  The Panit Platform has no third-party API or MCP for agents, so ask the user
+  to create the app. Unless explicitly instructed, do not attempt to bypass the
+  Platform's internal APIs.
+</AgentInstruction>
+
+## OAuth flow
+
+Use the PKCE flow. The Faber API is the Resource here.
+
+Instead of hardcoding endpoints, read them from the public metadata.
+
+### 1. Discover the endpoints
+
+```bash
+curl https://faber.panit.dev/.well-known/oauth-protected-resource/external
+```
+
+```json
+{
+  "resource": "https://faber.panit.dev/external",
+  "authorization_servers": ["https://auth.panit.dev"],
+  "scopes_supported": ["projects:use", "models:use"],
+  "bearer_methods_supported": ["header"]
+}
+```
+
+For each entry in `authorization_servers`, read the authorization server metadata
+to obtain `authorization_endpoint` and `token_endpoint`.
+
+```bash
+curl https://auth.panit.dev/.well-known/oauth-authorization-server
+```
+
+### 2. Authorization request
+
+Send the user's browser to `authorization_endpoint`.
+
+| Parameter               | Value                                                              |
+| ----------------------- | ------------------------------------------------------------------ |
+| `response_type`         | `code`                                                             |
+| `client_id`             | The client ID issued when you registered                           |
+| `redirect_uri`          | **Exactly** the same value as the Redirect URI you registered      |
+| `scope`                 | `projects:use models:use`                                          |
+| `resource`              | `https://faber.panit.dev/external`                                 |
+| `state`                 | An arbitrary value to verify in the callback                       |
+| `code_challenge`        | The SHA-256 of `code_verifier`, encoded as base64url               |
+| `code_challenge_method` | `S256`                                                             |
+
+```text
+https://auth.panit.dev/oauth2/authorize
+  ?response_type=code
+  &client_id=YOUR_CLIENT_ID
+  &redirect_uri=https%3A%2F%2Fapp.example.com%2Foauth%2Fcallback
+  &scope=projects%3Ause%20models%3Ause
+  &resource=https%3A%2F%2Ffaber.panit.dev%2Fexternal
+  &state=RANDOM_STATE
+  &code_challenge=CODE_CHALLENGE
+  &code_challenge_method=S256
+```
+
+<Callout title="resource and PKCE">
+  `resource` is the resource indicator. Tokens are bound to this value, so
+  without it no token for Faber is issued. PKCE only accepts `S256`; `plain` or
+  omitting the method is rejected. Create a new `code_verifier` for every
+  request and keep it until the callback.
+</Callout>
+
+The first time a user approves the app, a consent screen is shown asking for
+approval of the app's scopes (in this case `projects:use` and `models:use`) and
+the target resource. If the user declines, they are redirected to
+`redirect_uri` with `error=access_denied`.
+
+### 3. Callback and token exchange
+
+After verifying that the callback `state` matches the value you sent, exchange
+`code` for a token at `token_endpoint`. Since this is a PKCE client, there is no
+`client_secret`.
+
+```bash
+curl -X POST https://auth.panit.dev/oauth2/token \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  -d 'grant_type=authorization_code' \
+  -d 'code=CODE' \
+  -d 'redirect_uri=https://app.example.com/oauth/callback' \
+  -d 'client_id=YOUR_CLIENT_ID' \
+  -d 'code_verifier=CODE_VERIFIER' \
+  -d 'resource=https://faber.panit.dev/external'
+```
+
+```json
+{
+  "access_token": "eyJ...",
+  "token_type": "Bearer",
+  "expires_in": 600,
+  "refresh_token": "aeg_rt_...",
+  "scope": "projects:use models:use"
+}
+```
+
+`resource` must be the same value as in the authorization request, and may be
+omitted.
+
+<Callout title="Token lifetime">
+  Access tokens are valid for 10 minutes by default. A new `refresh_token` value
+  is returned on every refresh, so store the new value. Reusing a
+  `refresh_token` invalidates all tokens, so be careful.
+</Callout>
+
+### 4. Testing the API
+
+```bash
+curl https://faber.panit.dev/external/v1/project \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+```json
+{ "id": "0190f0c2-..." }
+```
+
+This project is dedicated to your app. It is created on the first call and does
+not appear in the user's project list. The app uses this `id` for all subsequent
+calls.
+
+### 5. Refreshing tokens
+
+Refresh before expiry, or when a `401` occurs.
+
+```bash
+curl -X POST https://auth.panit.dev/oauth2/token \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  -d 'grant_type=refresh_token' \
+  -d 'refresh_token=REFRESH_TOKEN' \
+  -d 'client_id=YOUR_CLIENT_ID' \
+  -d 'resource=https://faber.panit.dev/external'
+```
+
+## Authentication rules
+
+- All `/external/v1/*` requests only accept an OAuth access token in the
+  `Authorization: Bearer` header. Tokens that Faber uses internally and the
+  `surge_session` cookie are rejected.
+- Access tokens are verified offline for signature and expiry, and Faber
+  periodically checks with the authorization server that the token is still
+  valid.
+- If the user disconnects the app in their account settings, the tokens are
+  deactivated and the app project is deleted. If the user approves the app
+  again, a new project is created.
+
+## Error handling
+
+Error bodies have the following shape. Branch on `code`.
+
+```json
+{ "error": "...", "code": "..." }
+```
+
+| Status | `code`                  | Meaning                                                                         |
+| ------ | ----------------------- | ------------------------------------------------------------------------------- |
+| `401`  | –                       | The token is missing, expired, invalid, or the connection was disconnected.     |
+| `403`  | `models_scope_required` | You tried to start a run without `models:use`. Re-consent with both scopes.     |
+| `404`  | –                       | The project or session does not exist, or does not belong to this app.          |
+| `409`  | `session_archived`      | You sent a message to an archived session. Open a new session with the key.     |
+
+On a `401`, refresh the token and retry.
+If it is still `401`, the OAuth connection has been revoked, so have the user go
+through the OAuth flow again.

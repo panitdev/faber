@@ -1,0 +1,80 @@
+---
+title: Sessions
+description: Open, resume, and send messages to sessions in your app's project
+---
+
+All session paths use the `id` of the app's project returned by
+`GET /external/v1/project`. Sessions of other projects or other apps return
+`404`.
+
+## Opening a session
+
+`POST /external/v1/projects/{id}/sessions` gets or creates the session that `key`
+points to.
+
+| Field     | Description                                                     |
+| --------- | --------------------------------------------------------------- |
+| `key`     | A value identifying the session. 1–128 bytes of printable ASCII |
+| `message` | Optional. The first message to send after opening the session   |
+| `model`   | Required when `message` is present. An alias from `GET /models` |
+| `effort`  | Optional. A reasoning effort the `model` accepts                |
+
+```bash
+curl -X POST https://faber.panit.dev/external/v1/projects/$PROJECT_ID/sessions \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"key": "ticket-123"}'
+```
+
+```json
+{ "id": "0190f0c2-...", "created": true }
+```
+
+Calling again with the same `key` returns the existing session with
+`created: false`. The key is get-or-create, so retries are safe.
+
+<Callout title="Send the first message separately">
+  Sending `message` with the request starts a run. If your app may retry, open
+  the session without a message and send the message to `…/messages` with a
+  `dedupe_id`. The `message` in the open request is sent again on every call.
+</Callout>
+
+## Sending messages
+
+`POST /external/v1/projects/{id}/sessions/{sid}/messages` records the message and
+responds with `202`. Requires `models:use`.
+
+```json
+{
+  "message": "Summarize this issue.",
+  "dedupe_id": "msg-001",
+  "model": "fast",
+  "effort": "medium"
+}
+```
+
+```json
+{ "duplicate": false }
+```
+
+If `dedupe_id` is already recorded in this session, nothing changes and
+`"duplicate": true` is returned. Use the same `dedupe_id` when retrying.
+
+## Archiving sessions
+
+`DELETE /external/v1/projects/{id}/sessions/{sid}` soft-archives the session and
+returns `204`. Calling it again on an already archived session still succeeds.
+Opening the same key again creates a new session.
+
+## Limits and errors
+
+| Status | `code`              | Meaning                                                                          |
+| ------ | ------------------- | -------------------------------------------------------------------------------- |
+| `409`  | `session_archived`  | You sent a message to an archived session. Open a new one with the key.          |
+| `422`  | `invalid_key`       | The key is not 1–128 bytes of printable ASCII.                                   |
+| `422`  | `empty_message`     | The message is empty.                                                            |
+| `422`  | `message_too_large` | The message exceeds 8 KiB, or `dedupe_id` has an invalid format.                 |
+| `429`  | `session_limit`     | The app exceeded the number of active sessions it may hold.                      |
+| `429`  | `busy`              | The session has too many pending messages, or the per-minute limit was exceeded. |
+
+On `429`, retry shortly with the same `dedupe_id`.

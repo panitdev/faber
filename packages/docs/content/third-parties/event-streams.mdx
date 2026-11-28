@@ -1,0 +1,62 @@
+---
+title: Event Streams
+description: Follow project and session events in real time
+---
+
+Stream project- or session-scoped events with
+Server-sent Events ([MDN](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events)).
+Keep-alive is 15 seconds.
+
+| Endpoint                                               | Scope                                          |
+| ------------------------------------------------------ | ---------------------------------------------- |
+| `GET /external/v1/projects/{id}/stream`                | All sessions and subagents in the project      |
+| `GET /external/v1/projects/{id}/sessions/{sid}/stream` | Sessions opened by the app and their subagents |
+
+```bash
+curl -N https://faber.panit.dev/external/v1/projects/$PROJECT_ID/stream \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Every event is JSON shaped as `{"v": 1, "type": "...", ...}`. Events that
+belong to a session include `session_id`, and subagent events include a
+`parent_session_id` field pointing to the parent session. Ignore unknown fields
+and event types.
+
+## Event types
+
+| `type`        | Description                                                                  |
+| ------------- | ---------------------------------------------------------------------------- |
+| `input`       | The input text that started the run                                          |
+| `text_delta`  | A fragment of text the model is writing                                      |
+| `message`     | A completed model message. `content` is an array of `text`/`tool_use` blocks |
+| `tool_use`    | The agent started using a tool. Informational event                          |
+| `tool_result` | A tool responded. Contains only `name` and `is_error`                        |
+| `run_end`     | The run ended. `outcome` is one of `finished`, `failed`, `stopped`           |
+| `tool_call`   | A tool call **the app must answer**. Contains `call_id`, `name`, `input`     |
+| `lagged`      | The stream fell behind and skipped events. `missed` is the number skipped    |
+| `stream_end`  | The last event of the stream. `reason` tells you why it ended                |
+
+```text
+event: tool_call
+data: {"v":1,"type":"tool_call","session_id":"...","call_id":"call_...","name":"search","input":{"q":"..."}}
+```
+
+Answer `tool_call` through the tool result path in
+[Remote Tools](/docs/third-parties/remote-tools). The app is considered
+connected only while a project stream is open.
+
+## Stream termination
+
+The `reason` of `stream_end` is one of the following.
+
+| `reason`          | Meaning                                                    | Next action                    |
+| ----------------- | ---------------------------------------------------------- | ------------------------------ |
+| `token_expired`   | The access token that opened the stream expired            | Reconnect with a new token     |
+| `token_inactive`  | The token is no longer active                              | Run the OAuth connection again |
+| `project_retired` | The user disconnected, or the app went unused for too long | Do not expect a new project    |
+| `unavailable`     | Could not verify whether the token is active               | Reconnect after a short delay  |
+
+The stream ends on its own just before expiry. Clients should reconnect when
+they receive `stream_end` or the connection drops, and it is better to use a
+short backoff instead of the `retry` value. Note that when you receive
+`lagged`, the missed tool calls are treated as unanswered by the app.

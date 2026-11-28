@@ -1,0 +1,79 @@
+---
+title: 세션
+description: 앱 프로젝트에서 세션을 열고, 이어가고, 메시지를 보내기
+---
+
+모든 세션 경로는 `GET /external/v1/project`가 돌려준 앱의 프로젝트 `id`를
+사용합니다. 다른 프로젝트나 다른 앱의 세션은 `404`입니다.
+
+## 세션 열기
+
+`POST /external/v1/projects/{id}/sessions`는 `key`가 가리키는 세션을
+가져오거나 새로 만듭니다.
+
+| 필드      | 설명                                                |
+| --------- | --------------------------------------------------- |
+| `key`     | 세션을 식별하는 값. 1~128바이트의 출력 가능한 ASCII |
+| `message` | 선택. 세션을 연 뒤 보낼 첫 메시지                   |
+| `model`   | `message`가 있을 때 필수. `GET /models`의 별칭      |
+| `effort`  | 선택. `model`이 받는 사고 강도                      |
+
+```bash
+curl -X POST https://faber.panit.dev/external/v1/projects/$PROJECT_ID/sessions \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"key": "ticket-123"}'
+```
+
+```json
+{ "id": "0190f0c2-...", "created": true }
+```
+
+같은 `key`로 다시 호출하면 기존 세션과 `created: false`를 돌려줍니다. 키는
+get-or-create이므로 재시도해도 안전합니다.
+
+<Callout title="첫 메시지는 따로 보내세요">
+  `message`를 함께 보내면 그 요청이 실행을 시작합니다. 재시도할 수 있는 앱이라면
+  세션은 메시지 없이 열고, 메시지는 `dedupe_id`와 함께 `…/messages`로 보내세요.
+  열기 요청의 `message`는 호출할 때마다 다시 전송됩니다.
+</Callout>
+
+## 메시지 보내기
+
+`POST /external/v1/projects/{id}/sessions/{sid}/messages`는 메시지를 기록한 뒤
+`202`로 응답합니다. `models:use`가 필요합니다.
+
+```json
+{
+  "message": "Summarize this issue.",
+  "dedupe_id": "msg-001",
+  "model": "fast",
+  "effort": "medium"
+}
+```
+
+```json
+{ "duplicate": false }
+```
+
+`dedupe_id`가 이미 이 세션에 기록되어 있으면 아무것도 바꾸지 않고
+`"duplicate": true`를 반환합니다. 재시도할 때는 같은 `dedupe_id`를 쓰세요.
+
+## 세션 보관
+
+`DELETE /external/v1/projects/{id}/sessions/{sid}`는 세션을 소프트
+보관하고 `204`를 반환합니다. 이미 보관된 세션에 다시 호출해도 성공합니다.
+보관한 키로 다시 열면 새 세션이 만들어집니다.
+
+## 제한과 오류
+
+| 상태  | `code`              | 의미                                                          |
+| ----- | ------------------- | ------------------------------------------------------------- |
+| `409` | `session_archived`  | 보관된 세션에 메시지를 보냈습니다. 키로 새로 여세요.          |
+| `422` | `invalid_key`       | 키가 1~128바이트의 출력 가능한 ASCII가 아닙니다.              |
+| `422` | `empty_message`     | 메시지가 비어 있습니다.                                       |
+| `422` | `message_too_large` | 메시지가 8 KiB를 넘거나 `dedupe_id` 형식이 잘못되었습니다.    |
+| `429` | `session_limit`     | 앱이 보유할 수 있는 활성 세션 수를 넘었습니다.                |
+| `429` | `busy`              | 세션에 대기 중인 메시지가 너무 많거나 분당 한도를 넘었습니다. |
+
+`429`는 잠시 후 같은 `dedupe_id`로 다시 시도하세요.
