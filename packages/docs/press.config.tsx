@@ -1,6 +1,7 @@
 import { createPress } from "fumapress";
 import { metaSchema, pageSchema } from "fumapress/schema";
 import { defineDocs } from "fumadocs-mdx/macro";
+import { defineI18n } from "fumadocs-core/i18n";
 
 const docs = defineDocs({
   dir: "content",
@@ -16,8 +17,45 @@ const docs = defineDocs({
   },
 });
 
-export default createPress(docs.toFumadocsSource()).config({
+// English pages live at content/<page>.mdx and stay at /docs/<page>; a Korean
+// translation is content/<page>.ko.mdx (and meta.ko.json) at /docs/ko/<page>.
+// A page with no translation falls back to English, marked noindex.
+const i18n = defineI18n({
+  languages: ["en", "ko"],
+  defaultLanguage: "en",
+  hideLocale: "default-locale",
+});
+
+export default createPress(docs.toFumadocsSource(), { i18n }).config({
   site: {
     name: "Faber",
+  },
+  ui: {
+    translations: i18n.translations().add({
+      en: { displayName: "English" },
+      ko: {
+        displayName: "한국어",
+        "Search(search trigger)": "검색",
+        "Search(search dialog)": "문서 검색",
+        "No results found(search dialog)": "검색 결과가 없습니다",
+        "Search failed(search dialog)": "검색에 실패했습니다",
+        "On this page(table of contents)": "이 페이지의 내용",
+        "No Headings(table of contents)": "제목 없음",
+        "Table of Contents(inline table of contents)": "목차",
+        "Next Page(pagination)": "다음",
+        "Previous Page(pagination)": "이전",
+        "Last updated on(page footer)": "마지막 수정",
+        "Choose a language(language switcher)": "언어 선택",
+        "Language(language switcher)": "언어",
+        "Theme(site menu)": "테마",
+        "Skip to Content(skip link)": "본문으로 건너뛰기",
+        "Show Sidebar(sidebar)": "사이드바 열기",
+        "Hide Sidebar(sidebar)": "사이드바 닫기",
+        "Copy Markdown(page actions)": "Markdown 복사",
+        "Copied Markdown(page actions)": "복사됨",
+        "View as Markdown(page actions)": "Markdown으로 보기",
+        "Open(page actions)": "열기",
+      },
+    }),
   },
 });
