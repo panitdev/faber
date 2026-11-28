@@ -911,6 +911,45 @@ async fn execute(
             )
         }
     };
+    // The session's MCP connections, after every other tool. Their names
+    // are `mcp__<name>`, an id no plugin may take, so nothing they offer
+    // shadows a plugin's or an agent tool's.
+    let (tools, tool_invoker) = {
+        let opener = crate::mcp_connections::Opener {
+            db: state.db.clone(),
+            master_key: Arc::clone(&state.master_key),
+            egress: crate::mcp_connections::egress(&state.config),
+            limits: mcp::Limits::default(),
+        };
+        let mut host = crate::mcp_connections::HostTools::open(
+            &opener,
+            run_id,
+            session_id,
+            crate::mcp_connections::shared_parent(&found),
+            found.project_id,
+        )
+        .await?;
+        if host.is_empty() {
+            (tools, tool_invoker)
+        } else {
+            let mut tools = tools;
+            tools.append(&mut host.tools);
+            let host = Arc::new(host);
+            let rest = tool_invoker;
+            let invoker: harness::state::ToolInvoker =
+                Arc::new(move |name: String, input: Value| {
+                    let host = Arc::clone(&host);
+                    let rest = Arc::clone(&rest);
+                    Box::pin(async move {
+                        if host.offers(&name) {
+                            return Ok(host.invoke(&name, input).await);
+                        }
+                        rest(name, input).await
+                    })
+                });
+            (tools, invoker)
+        }
+    };
     // Settled to "not delivered" unless the run commits: whatever a failed
     // run drained goes back in the queue for the next one.
     let mut settle = plugin_run

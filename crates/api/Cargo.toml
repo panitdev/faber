@@ -21,6 +21,8 @@ proxies = { path = "../proxies" }
 search = { path = "../search" }
 presets = { path = "../presets" }
 plugin = { path = "../plugin" }
+# MCP: the tools of remote servers a session is connected to.
+mcp = { path = "../mcp" }
 # Scratch: the per-session environment, virtual or sandboxed.
 scratch = { path = "../scratch" }
 axum = { version = "0.8", features = ["macros", "ws"] }
@@ -72,12 +74,14 @@ base64 = "0.22"
 libc = "0.2"
 # Caches introspection answers for the external API's access tokens.
 moka = { version = "0.12", features = ["future"] }
-surge = { git = "https://github.com/panitdev/surge", rev = "69f6c2aad1f1683a417daacf860e36f8a048dbb0", features = [
+surge = { git = "https://github.com/panitdev/surge", rev = "133350d0034039d7b7f88c9759476c1150de7d25", features = [
   "router",
   "resource-server",
 ] }
 
 [dev-dependencies]
+# An MCP server for the MCP connections' database tests.
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-streamable-http-server"] }
 # Mints access tokens against a fake authorization server in the external API's tests.
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 tower = { version = "0.5", features = ["util"] }

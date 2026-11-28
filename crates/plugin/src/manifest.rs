@@ -23,6 +23,13 @@ pub const MAX_TOOL_NAME: usize = 64;
 /// occurrence in a sent name is always the join.
 pub const SEPARATOR: &str = "__";
 
+/// The id the host sends its MCP connections' tools under (`mcp__<name>`).
+/// No plugin may take it.
+pub const MCP_ID: &str = "mcp";
+
+/// Ids no plugin may take, because the host sends tools under them.
+pub const RESERVED_IDS: &[&str] = &[MCP_ID];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub id: String,
@@ -327,6 +334,9 @@ pub fn check_id(id: &str) -> Result<(), String> {
     if id.ends_with('_') {
         return Err(format!("`{id}` may not end with `_`"));
     }
+    if RESERVED_IDS.contains(&id) {
+        return Err(format!("`{id}` is reserved"));
+    }
     Ok(())
 }
 
@@ -407,6 +417,8 @@ mod tests {
         assert!(check_id("trailing_").is_err());
         assert!(check_id("Upper").is_err());
         assert!(check_id("9lives").is_err());
+        assert!(check_id("mcp").is_err());
+        assert!(check_id("mcp-tools").is_ok());
         assert_eq!(tool_name("github", "open_pr"), "github__open_pr");
         assert_eq!(
             split_tool_name("github__open_pr"),

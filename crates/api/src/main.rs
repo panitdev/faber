@@ -34,6 +34,7 @@ mod external_stream;
 mod inbox;
 mod integration;
 mod managed;
+mod mcp_connections;
 mod model_choice;
 mod models;
 mod plugins;

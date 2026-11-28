@@ -113,6 +113,7 @@ try to add your first host.
 | Variable | Default | Notes |
 |---|---|---|
 | `FABER_ALLOW_LOCAL_HOSTS` | **`true`** | Whether users may register hosts reached through the API process itself. |
+| `FABER_MCP_ALLOW_LOCAL` | `false` | Whether MCP connections may use `http` and reach this machine or private networks (loopback, RFC 1918, link-local and the cloud metadata addresses). An MCP URL comes from an app or a user, so leave this off outside a development setup with a local MCP server. |
 
 The default is permissive: anything other than the literal string `false` enables
 it. On a multi-user deployment **set this to `false`.** A local host is one
@@ -427,7 +428,7 @@ authenticated, `user_id`.
 
 Numeric settings and the `true`/`false` switches (`API_PORT`,
 `SURGE_SESSION_TTL_SECS`, the `FABER_PREVIEW_*_TIMEOUT_SECS` values,
-`FABER_ALLOW_LOCAL_HOSTS`, `SEARCH_PUBLIC_NETWORK`, and the external API's
+`FABER_ALLOW_LOCAL_HOSTS`, `FABER_MCP_ALLOW_LOCAL`, `SEARCH_PUBLIC_NETWORK`, and the external API's
 `*_SECS` values) stop the API at startup if they cannot be parsed. Unset or blank takes the default.
 
 ### `.env` files

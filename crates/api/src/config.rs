@@ -24,6 +24,11 @@ pub struct Config {
     /// Whether users may register hosts reached through the API process itself.
     /// Existing local hosts are left intact when this is disabled.
     pub allow_local_hosts: bool,
+    /// `FABER_MCP_ALLOW_LOCAL`: whether MCP connections may use `http` and
+    /// reach this machine or private networks. Off by default: an MCP URL
+    /// comes from an app or a user, and Faber dials it from inside its own
+    /// network. Only for a development setup with a local MCP server.
+    pub mcp_allow_local: bool,
     /// This API's own externally reachable base URL — what a machine *out
     /// there* dials to get here. Nothing else in this struct answers that:
     /// `surge_url` points at the auth service, and `cors_origins` names
@@ -289,6 +294,7 @@ impl Config {
                 })
                 .unwrap_or_default(),
             allow_local_hosts: required_valid("FABER_ALLOW_LOCAL_HOSTS", true),
+            mcp_allow_local: required_valid("FABER_MCP_ALLOW_LOCAL", false),
             public_url: env::var("FABER_PUBLIC_URL")
                 .ok()
                 .map(|value| value.trim().trim_end_matches('/').to_owned())

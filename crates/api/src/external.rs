@@ -42,8 +42,8 @@ use uuid::Uuid;
 
 use crate::{
     auth::SurgeIdentity, config::ExternalSettings, error::AppError, external_events,
-    external_sessions, external_stream, integration, managed, model_choice, models::user::User,
-    plugins::daemon::BindingKey, remote_tools, state::AppState,
+    external_sessions, external_stream, integration, managed, mcp_connections, model_choice,
+    models::user::User, plugins::daemon::BindingKey, remote_tools, state::AppState,
 };
 
 /// Everything on an app's managed project for this user.
@@ -357,6 +357,18 @@ struct OpenSession {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    /// The app's MCP server, whose tools the session's runs get. Replaces
+    /// the one the app supplied for this session before; absent leaves it.
+    #[serde(default)]
+    mcp: Option<SuppliedMcp>,
+}
+
+/// An app's MCP server for a session. No `Debug`: it holds the token.
+#[derive(Deserialize)]
+struct SuppliedMcp {
+    url: String,
+    /// Sent to the server as `Authorization: Bearer <token>`.
+    token: String,
 }
 
 /// The body of `POST …/sessions/{sid}/messages`.
@@ -465,6 +477,22 @@ async fn open_session(
 ) -> Response {
     let result = async {
         let first = first_run(&caller.token, &body)?;
+        if let Some(supplied) = &body.mcp {
+            mcp_connections::check_supplied(
+                &supplied.url,
+                Some(&supplied.token),
+                mcp_connections::egress(&state.config),
+            )
+            .map_err(|refused| {
+                AppError::Coded {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "invalid_mcp",
+                    message: refused.to_string(),
+                    details: None,
+                }
+                .into_response()
+            })?;
+        }
         let binding = caller_binding(&state, &caller, project)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -484,10 +512,28 @@ async fn open_session(
         let opened = external_sessions::open(sessions, &binding, &body.key)
             .await
             .map_err(IntoResponse::into_response)?;
+        let session: Uuid = opened.id.parse().map_err(|error| {
+            AppError::internal("external.open_session.id", error).into_response()
+        })?;
+        // Written before the first message is sent, so its run has the tools.
+        if let Some(supplied) = &body.mcp {
+            let token = secrecy::SecretString::from(supplied.token.clone());
+            let mut conn = state
+                .db
+                .get()
+                .await
+                .map_err(|error| AppError::from(error).into_response())?;
+            mcp_connections::put_external(
+                &mut conn,
+                &state.master_key,
+                session,
+                &supplied.url,
+                Some(&token),
+            )
+            .await
+            .map_err(IntoResponse::into_response)?;
+        }
         if let Some((message, model)) = first {
-            let session: Uuid = opened.id.parse().map_err(|error| {
-                AppError::internal("external.open_session.id", error).into_response()
-            })?;
             external_sessions::send(sessions, &binding, session, message, None, &model)
                 .await
                 .map_err(IntoResponse::into_response)?;

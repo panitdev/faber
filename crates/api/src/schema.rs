@@ -449,6 +449,22 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    mcp_connection (id) {
+        id -> Uuid,
+        scope -> Text,
+        session_id -> Nullable<Uuid>,
+        project_id -> Nullable<Uuid>,
+        origin -> Text,
+        url -> Text,
+        token_ciphertext -> Nullable<Bytea>,
+        token_nonce -> Nullable<Bytea>,
+        tools -> Nullable<Jsonb>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
 diesel::joinable!(agent_credential -> host (host_id));
 diesel::joinable!(agent_enrollment -> host (host_id));
 diesel::joinable!(binding_event_cursor -> session (session_id));
@@ -469,6 +485,8 @@ diesel::joinable!(model_presets -> creator_models (creator_model_id));
 diesel::joinable!(model_preset_rebinds -> models (model_id));
 diesel::joinable!(model_presets -> users (user_id));
 diesel::joinable!(model_providers -> users (user_id));
+diesel::joinable!(mcp_connection -> session (session_id));
+diesel::joinable!(mcp_connection -> project (project_id));
 diesel::joinable!(presentation -> session (session_id));
 diesel::joinable!(run -> thread (thread_id));
 diesel::joinable!(session -> workspace (workspace_id));
@@ -505,6 +523,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     host,
     host_container,
     host_probe,
+    mcp_connection,
     model_presets,
     model_providers,
     model_preset_rebinds,
