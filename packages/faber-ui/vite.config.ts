@@ -27,6 +27,16 @@ export default defineConfig({
       "/api": {
         target: "http://127.0.0.1:3001",
         changeOrigin: true
+      },
+      // The external API and its protected resource metadata. A regex, so
+      // that a UI path that only starts with "/external" stays the UI's.
+      "^/external(/|$)": {
+        target: "http://127.0.0.1:3001",
+        changeOrigin: true
+      },
+      "/.well-known/oauth-protected-resource/external": {
+        target: "http://127.0.0.1:3001",
+        changeOrigin: true
       }
     }
   },

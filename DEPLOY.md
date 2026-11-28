@@ -279,7 +279,9 @@ SURGE_COOKIE_DOMAIN=.faber.example.com
 ```
 
 Same-origin behind one proxy is simpler and avoids the CORS question entirely:
-leave `FABER_API_URL` empty and route `/api/*` to the API.
+leave `FABER_API_URL` empty and route `/api/*` to the API. With the external
+API on, also route `/external/*` and
+`/.well-known/oauth-protected-resource/external` to it (§7).
 
 ---
 
@@ -361,6 +363,9 @@ and the server will serve a locally built binary for its own architecture, so
 4. Create a host owned by the account that will use it.
 5. Enroll its agent from the host detail view or `POST
    /api/hosts/{id}/agent/enroll`.
+6. For the external API: register Faber's resource in Surge, then set
+   `FABER_OAUTH_ISSUER` and `FABER_EXTERNAL_RESOURCE_URI` and restart the
+   API (§7).
 
 ### Upgrading a deployment
 
@@ -422,8 +427,8 @@ authenticated, `user_id`.
 
 Numeric settings and the `true`/`false` switches (`API_PORT`,
 `SURGE_SESSION_TTL_SECS`, the `FABER_PREVIEW_*_TIMEOUT_SECS` values,
-`FABER_ALLOW_LOCAL_HOSTS`, `SEARCH_PUBLIC_NETWORK`) stop the API at startup if
-they cannot be parsed. Unset or blank takes the default.
+`FABER_ALLOW_LOCAL_HOSTS`, `SEARCH_PUBLIC_NETWORK`, and the external API's
+`*_SECS` values) stop the API at startup if they cannot be parsed. Unset or blank takes the default.
 
 ### `.env` files
 
@@ -433,6 +438,131 @@ a hazard in an image — a stray `.env` baked into a container silently override
 nothing (real environment variables win) but a *missing* one can make a locally
 working configuration look like a deployment bug. Prefer real environment
 variables in production and treat `.env` as a development affordance.
+
+---
+
+## 7. The external API
+
+`/external/v1/*` is where a third-party app runs Faber agents for a user with
+an OAuth access token from Surge. Faber is only the resource server: Surge
+issues the tokens, shows the consent screen and lets users disconnect apps.
+Faber registers nothing in Surge at runtime, so turning the API on is an
+operator step done once per deployment.
+
+The external API is **off unless both `FABER_OAUTH_ISSUER` and
+`FABER_EXTERNAL_RESOURCE_URI` are set**. With either one unset the API logs
+that it serves no external API and mounts no `/external` route.
+
+### Configuration
+
+| Variable | Default | Notes |
+|---|---|---|
+| `FABER_OAUTH_ISSUER` | *(none)* | Surge's issuer, equal to Surge's `SURGE_OAUTH_ISSUER`. A token's `iss` must match it exactly, and Surge's signing keys and introspection endpoint are discovered from it. |
+| `FABER_EXTERNAL_RESOURCE_URI` | *(none)* | `https://<faber-api>/external`, as registered in Surge below. Tokens carry it as `aud`. Its path must be `/external` or the API stops at boot. It names no version, so a later `v2` does not make every user reconnect. |
+| `FABER_INTROSPECT_TTL_SECS` | `60` | How long an `active` introspection answer is trusted. This is the longest a disconnected app can keep working, up to the token's own expiry. |
+| `FABER_OAUTH_JWKS_CACHE_SECS` | `300` | How long Surge's signing keys are cached. |
+| `FABER_IDLE_RETIRE_SECS` | `2592000` (30 days) | A managed project with no request for this long is retired. |
+| `FABER_RETIRED_KEEP_SECS` | `2592000` (30 days) | How long a retired managed project is kept before it is deleted. |
+| `FABER_TOOL_TIMEOUT_DEFAULT_SECS` | `60` | How long a call of an app's tool waits when the tool names no timeout. Must be from 1 to the maximum. |
+| `FABER_TOOL_TIMEOUT_MAX_SECS` | `600` | The longest timeout a tool may name. |
+
+With the external API on, **`SURGE_SERVICE_TOKEN` must be set and its service
+must hold the `introspect` grant**. The API refuses to start without the
+token: an offline signature check cannot see a user disconnecting an app, so
+Faber would otherwise trust every unexpired token.
+
+### Registering Faber's resource in Surge
+
+Do this once, before setting the two variables above. It needs operator access
+to `surge-server` (or a service token with `oauth_admin`). Faber's own service
+token cannot do it, and should not hold `oauth_admin`.
+
+**1. Create the resource, owned by Faber's service.** `--service` must be the
+service whose token is Faber's `SURGE_SERVICE_TOKEN`.
+
+```sh
+surge-server oauth resource create \
+  --uri https://api.faber.example.com/external \
+  --service faber \
+  --scope projects:use --scope models:use \
+  --describe "projects:use=Run agents for this app in a private Faber project" \
+  --describe "models:use=Use your Faber models and their credentials. Usage is billed to you."
+```
+
+It must be a *service* registration owned by Faber. Surge answers
+introspection only for resources the calling service owns. If the resource is
+owned by another service, or registered as a delegated resource (as the
+platform's registrar credential would make it), every introspection answers
+`active: false` and **every app's every request is refused** with 401, while
+the tokens themselves verify fine.
+
+**2. Admit the platform's clients.** App developers register their OAuth
+clients on the Panit Platform, which creates them in Surge as a registrar
+service. A registrar may bind a client to Faber's resource only if the
+resource lists it:
+
+```sh
+surge-server oauth resource set-client-registrars \
+  https://api.faber.example.com/external --registrar <platform service name>
+```
+
+This only lets those apps ask users. Users still approve each app at consent,
+and the token's audience and scopes are still checked. Removing a registrar
+later ends the grants of its clients at Faber. Do not set this until every
+Surge node runs a release with migration 21: an older node does not check the
+list when it issues tokens.
+
+**3. Optionally, open the resource to client ID metadata documents (CIMD).**
+This lets a public client (no secret) connect with a client ID that is the URL
+of its metadata document, without registering on the platform. The CLI has no
+flag for it; use the service API with an `oauth_admin` token:
+
+```sh
+curl -X PATCH \
+  -H "Authorization: Bearer $SURGE_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"cimd_open": true}' \
+  "$SURGE_URL/v1/oauth/resources/https%3A%2F%2Fapi.faber.example.com%2Fexternal"
+```
+
+**Never create a client without a resource list** (`surge-server oauth client
+create` without `--resource`). Such a client may request tokens for every
+service resource in Surge, not only Faber's.
+
+**4. Configure and restart the API:**
+
+```sh
+FABER_OAUTH_ISSUER=https://auth.example.com
+FABER_EXTERNAL_RESOURCE_URI=https://api.faber.example.com/external
+```
+
+`surge-server oauth resource list` shows the registration, its owner and its
+registrars.
+
+### Routing
+
+Forward these two paths to the API on the origin the resource URI names, in
+addition to `/api/*`:
+
+- `/external/*`
+- `/.well-known/oauth-protected-resource/external`
+
+Forward exactly that metadata path, not all of `/.well-known`. It is how an app
+finds Surge: a 401 from `/external` points at it in its `WWW-Authenticate`
+header, and it must answer without a token. If the proxy sends unmatched
+paths to the UI, a missed route answers with the UI's HTML shell and a 200,
+which apps cannot tell from a broken API.
+
+`GET /external/v1/projects/{id}/sessions/{sid}/stream` is a long-lived event
+stream. Turn response buffering off for `/external/*` and give it a read
+timeout well above a few minutes, or events arrive late and the stream is cut.
+
+The external API is called by apps' servers, not by browsers, so it sits
+outside `CORS_ORIGIN` and accepts no cookies. Only an
+`Authorization: Bearer` access token gets in.
+
+The Vite dev server forwards both paths to `127.0.0.1:3001`, as it does
+`/api`.
 
 ---
 
