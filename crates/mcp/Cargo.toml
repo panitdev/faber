@@ -1,0 +1,40 @@
+[package]
+name = "mcp"
+version = "0.1.0"
+edition = "2024"
+
+# Faber's MCP client: tools/list and tools/call against a remote server over
+# streamable HTTP. Core, not a plugin: it depends on no plugin, database or
+# run machinery, so the external API's app-supplied connections and a
+# user's own can both sit on it.
+[dependencies]
+rmcp = { version = "3.12", default-features = false, features = [
+  "client",
+  "transport-streamable-http-client-reqwest",
+  "reqwest-tls-no-provider",
+] }
+# The connection's HTTP client. Its TLS config is built here (the `ring`
+# provider, webpki's roots) and handed over whole, so nothing about the
+# connection comes from this process's ambient setup: no proxy variables,
+# no system roots.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+async-trait = "0.1"
+secrecy = "0.10"
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["net", "time"] }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+rmcp = { version = "3.12", default-features = false, features = [
+  "client",
+  "server",
+  "transport-streamable-http-client-reqwest",
+  "transport-streamable-http-server",
+  "reqwest-tls-no-provider",
+] }
+axum = "0.8"
+tokio = { version = "1", features = ["full", "test-util"] }
