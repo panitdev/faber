@@ -3,6 +3,8 @@ title: 세션
 description: 앱 프로젝트에서 세션을 열고, 이어가고, 메시지를 보내기
 ---
 
+import { TypeTable } from "fumadocs-ui/components/type-table";
+
 모든 세션 경로는 `GET /external/v1/project`가 돌려준 앱의 프로젝트 `id`를
 사용합니다. 다른 프로젝트나 다른 앱의 세션은 `404`입니다.
 
@@ -38,6 +40,26 @@ get-or-create이므로 재시도해도 안전합니다.
   세션은 메시지 없이 열고, 메시지는 `dedupe_id`와 함께 `…/messages`로 보내세요.
   열기 요청의 `message`는 호출할 때마다 다시 전송됩니다.
 </Callout>
+
+## 세션 불러오기
+
+`GET /external/v1/projects/{id}/sessions/{sid}/events`는 세션 transcript를 불러옵니다.
+
+지원되는 쿼리 파라미터는 다음과 같습니다.
+
+<TypeTable
+  type={{
+    after: {
+      description: "이전 /events 요청에서 받은 cursor 값",
+      type: "string",
+    },
+    limit: {
+      description: "불러올 최대 이벤트 수를 지정합니다. (최대 500)",
+      type: "number",
+      default: 100,
+    },
+  }}
+/>
 
 ## 메시지 보내기
 

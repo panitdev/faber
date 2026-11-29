@@ -3,6 +3,8 @@ title: Sessions
 description: Open, resume, and send messages to sessions in your app's project
 ---
 
+import { TypeTable } from "fumadocs-ui/components/type-table";
+
 All session paths use the `id` of the app's project returned by
 `GET /external/v1/project`. Sessions of other projects or other apps return
 `404`.
@@ -39,6 +41,27 @@ Calling again with the same `key` returns the existing session with
   the session without a message and send the message to `…/messages` with a
   `dedupe_id`. The `message` in the open request is sent again on every call.
 </Callout>
+
+## Loading a session
+
+`GET /external/v1/projects/{id}/sessions/{sid}/events` returns the session
+transcript.
+
+The supported query parameters are:
+
+<TypeTable
+  type={{
+    after: {
+      description: "Cursor value received from a previous /events request",
+      type: "string",
+    },
+    limit: {
+      description: "Maximum number of events to load. (up to 500)",
+      type: "number",
+      default: 100,
+    },
+  }}
+/>
 
 ## Sending messages
 
