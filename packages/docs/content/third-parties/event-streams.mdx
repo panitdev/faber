@@ -49,3 +49,14 @@ The `reason` of `stream_end` is one of the following.
 The stream ends on its own just before expiry. Clients should reconnect when
 they receive `stream_end` or the connection drops, and it is better to use a
 short backoff instead of the `retry` value.
+
+## Switching streams
+
+The stream ends about 30 seconds before its access token expires. To avoid a gap,
+[refresh the token](/docs/third-parties/creating-application#5-refreshing-tokens)
+before then, open a new stream with the new token, and drop the old one once the
+new one is connected.
+
+While both are open, the same events can arrive on both, and events have no ID,
+so your app has to handle duplicates around the switch. Events missed while no
+stream is open, such as after a network failure, are not sent again.

@@ -11,12 +11,12 @@ To build an app that integrates with Faber, you first need to register an OAuth 
 Sign in to the [Panit Platform](https://platform.panit.dev/oauth-clients).
 On the `OAuth clients` screen, press `Register client` and set the following fields.
 
-| Field            | Description                                                        |
-| ---------------- | ------------------------------------------------------------------ |
-| Application name | The name of the app you are creating                               |
-| Client type      | `Public•PKCE` (the default)                                        |
-| Redirect URIs    | The URI of your app that handles the token after the OAuth flow    |
-| Allowed scopes   | `projects:use models:use`                                          |
+| Field            | Description                                                     |
+| ---------------- | --------------------------------------------------------------- |
+| Application name | The name of the app you are creating                            |
+| Client type      | `Public•PKCE` (the default)                                     |
+| Redirect URIs    | The URI of your app that handles the token after the OAuth flow |
+| Allowed scopes   | `projects:use models:use`                                       |
 
 <Callout title="About scopes">
   Faber does not currently support outsider models, so the `models:use` scope is
@@ -62,16 +62,16 @@ curl https://auth.panit.dev/.well-known/oauth-authorization-server
 
 Send the user's browser to `authorization_endpoint`.
 
-| Parameter               | Value                                                              |
-| ----------------------- | ------------------------------------------------------------------ |
-| `response_type`         | `code`                                                             |
-| `client_id`             | The client ID issued when you registered                           |
-| `redirect_uri`          | **Exactly** the same value as the Redirect URI you registered      |
-| `scope`                 | `projects:use models:use`                                          |
-| `resource`              | `https://faber.panit.dev/external`                                 |
-| `state`                 | An arbitrary value to verify in the callback                       |
-| `code_challenge`        | The SHA-256 of `code_verifier`, encoded as base64url               |
-| `code_challenge_method` | `S256`                                                             |
+| Parameter               | Value                                                         |
+| ----------------------- | ------------------------------------------------------------- |
+| `response_type`         | `code`                                                        |
+| `client_id`             | The client ID issued when you registered                      |
+| `redirect_uri`          | **Exactly** the same value as the Redirect URI you registered |
+| `scope`                 | `projects:use models:use`                                     |
+| `resource`              | `https://faber.panit.dev/external`                            |
+| `state`                 | An arbitrary value to verify in the callback                  |
+| `code_challenge`        | The SHA-256 of `code_verifier`, encoded as base64url          |
+| `code_challenge_method` | `S256`                                                        |
 
 ```text
 https://auth.panit.dev/oauth2/authorize
@@ -130,7 +130,7 @@ omitted.
 <Callout title="Token lifetime">
   Access tokens are valid for 10 minutes by default. A new `refresh_token` value
   is returned on every refresh, so store the new value. Reusing a
-  `refresh_token` invalidates all tokens, so be careful.
+  `refresh_token` invalidates every token in the token family, so be careful.
 </Callout>
 
 ### 4. Testing the API
@@ -150,7 +150,13 @@ calls.
 
 ### 5. Refreshing tokens
 
-Refresh before expiry, or when a `401` occurs.
+Refresh before expiry, or when a `401` occurs. Refreshing early is safe: the
+previous access token keeps working until it expires.
+
+Run only one refresh at a time for each connection, and store the new
+`refresh_token` before doing anything else. If concurrent refreshes or a retry
+reuses an old one, the user may have to authorize your app again, and the app's
+project and its sessions may be lost.
 
 ```bash
 curl -X POST https://auth.panit.dev/oauth2/token \
@@ -181,12 +187,12 @@ Error bodies have the following shape. Branch on `code`.
 { "error": "...", "code": "..." }
 ```
 
-| Status | `code`                  | Meaning                                                                         |
-| ------ | ----------------------- | ------------------------------------------------------------------------------- |
-| `401`  | –                       | The token is missing, expired, invalid, or the connection was disconnected.     |
-| `403`  | `models_scope_required` | You tried to start a run without `models:use`. Re-consent with both scopes.     |
-| `404`  | –                       | The project or session does not exist, or does not belong to this app.          |
-| `409`  | `session_archived`      | You sent a message to an archived session. Open a new session with the key.     |
+| Status | `code`                  | Meaning                                                                     |
+| ------ | ----------------------- | --------------------------------------------------------------------------- |
+| `401`  | –                       | The token is missing, expired, invalid, or the connection was disconnected. |
+| `403`  | `models_scope_required` | You tried to start a run without `models:use`. Re-consent with both scopes. |
+| `404`  | –                       | The project or session does not exist, or does not belong to this app.      |
+| `409`  | `session_archived`      | You sent a message to an archived session. Open a new session with the key. |
 
 On a `401`, refresh the token and retry.
 If it is still `401`, the OAuth connection has been revoked, so have the user go
