@@ -22,6 +22,10 @@ belong to a session include `session_id`, and subagent events include a
 `parent_session_id` field pointing to the parent session. Ignore unknown fields
 and event types.
 
+Every event except `lagged` and `stream_end` also has an `event_id`. The same
+event has the same `event_id` on every stream that carries it. IDs are not
+ordered, so use them only to tell whether you have already handled an event.
+
 ## Event types
 
 | `type`        | Description                                                                  |
@@ -57,6 +61,6 @@ The stream ends about 30 seconds before its access token expires. To avoid a gap
 before then, open a new stream with the new token, and drop the old one once the
 new one is connected.
 
-While both are open, the same events can arrive on both, and events have no ID,
-so your app has to handle duplicates around the switch. Events missed while no
-stream is open, such as after a network failure, are not sent again.
+While both are open, the same events can arrive on both. Skip any event whose
+`event_id` you have already handled. Events missed while no stream is open, such
+as after a network failure, are not sent again.

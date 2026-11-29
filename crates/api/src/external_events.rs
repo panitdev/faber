@@ -28,6 +28,14 @@
 //! - The content of a built-in tool's result. An app's own tools' results are
 //!   the app's to begin with.
 //!
+//! Every event that stands for something that happened in a session carries
+//! an `event_id`, which an app dedupes by: two streams open at once deliver
+//! the same event under the same id, and so does a read of what a session
+//! has stored. So the id is derived from what is stored with a run event,
+//! never drawn at random as the event is sent. `lagged` and `stream_end`
+//! describe one connection and carry none. Ids are unordered: they say
+//! whether two events are one, not which came first.
+//!
 //! Adding a field or an event type is not a new version: apps ignore what
 //! they do not know. Changing or removing one is.
 
@@ -40,17 +48,45 @@ use crate::run::{KIND_INPUT, KIND_RUN_END, KIND_RUN_ERROR, KIND_RUN_INTERRUPTED}
 /// The version every event carries as `v`.
 pub const VERSION: u32 = 1;
 
+/// The UUIDv5 namespaces of event ids, one for each thing an id is derived
+/// from. Apps remember ids across connections and Faber's restarts, so
+/// neither these nor what is hashed under them may change.
+const RUN_EVENT_IDS: Uuid = Uuid::from_u128(0x6f1c0b5e_8a2d_4e7b_9c41_2b7d5a0e93f4);
+const TOOL_CALL_IDS: Uuid = Uuid::from_u128(0xd3a97e12_4c58_4b06_8f2a_71e9c4b05d6a);
+
 /// One event as the app reads it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Event {
     pub v: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<Uuid>,
     #[serde(flatten)]
     pub body: Body,
 }
 
 impl Event {
+    /// An event about the connection it is sent on, which has no id.
     pub fn new(body: Body) -> Self {
-        Event { v: VERSION, body }
+        Event {
+            v: VERSION,
+            event_id: None,
+            body,
+        }
+    }
+
+    /// The app's [`Body::ToolCall`], which no run event stands for: its id
+    /// comes from the session that made the call and the call's own id.
+    pub fn tool_call(source: Source, call_id: String, name: String, input: Value) -> Self {
+        let named = [source.session_id.as_bytes(), call_id.as_bytes()].concat();
+        Event {
+            event_id: Some(Uuid::new_v5(&TOOL_CALL_IDS, &named)),
+            ..Event::new(Body::ToolCall {
+                source,
+                call_id,
+                name,
+                input,
+            })
+        }
     }
 
     /// The SSE event name: the same as `type`.
@@ -187,8 +223,26 @@ pub enum EndReason {
 }
 
 /// The app's view of one run event of `source`, or `None` for an event that
-/// stays internal.
-pub fn from_run(source: Source, kind: &str, payload: &Value) -> Option<Body> {
+/// stays internal. `run`, `seq` and `kind` are the event's own, the same as
+/// it is sent live and as its transcript row holds them.
+pub fn from_run(source: Source, run: Uuid, seq: i64, kind: &str, payload: &Value) -> Option<Event> {
+    let body = body_of(source, kind, payload)?;
+    Some(Event {
+        event_id: Some(run_event_id(run, seq, kind)),
+        ..Event::new(body)
+    })
+}
+
+/// The id of a run event. The kind is part of it because `(run, seq)` can
+/// name two events: a run that fails partway numbers its terminal after the
+/// last event it stored, which may be a `seq` that a delta, sent but never
+/// stored, already used.
+fn run_event_id(run: Uuid, seq: i64, kind: &str) -> Uuid {
+    let named = [&run.as_bytes()[..], &seq.to_be_bytes(), kind.as_bytes()].concat();
+    Uuid::new_v5(&RUN_EVENT_IDS, &named)
+}
+
+fn body_of(source: Source, kind: &str, payload: &Value) -> Option<Body> {
     match kind {
         KIND_INPUT => {
             let text = text_of(payload)?;
@@ -301,7 +355,7 @@ mod tests {
                 { "type": "unknown", "raw": { "x": 1 } },
             ],
         });
-        let body = from_run(source(), "message", &payload).unwrap();
+        let body = body_of(source(), "message", &payload).unwrap();
         assert_eq!(
             wire(body),
             json!({
@@ -325,7 +379,7 @@ mod tests {
             "user_id": "00000000-0000-0000-0000-000000000009",
         });
         assert_eq!(
-            wire(from_run(source(), KIND_INPUT, &payload).unwrap()),
+            wire(body_of(source(), KIND_INPUT, &payload).unwrap()),
             json!({ "v": 1, "type": "input", "session_id": Uuid::from_u128(1), "text": "hello" })
         );
     }
@@ -335,7 +389,7 @@ mod tests {
         let text =
             json!({ "type": "block_delta", "index": 0, "delta": { "type": "text", "text": "Hi" } });
         assert_eq!(
-            from_run(source(), "block_delta", &text),
+            body_of(source(), "block_delta", &text),
             Some(Body::TextDelta {
                 source: source(),
                 text: "Hi".into()
@@ -347,7 +401,7 @@ mod tests {
             json!({ "type": "tool_input_json", "partialJson": "{" }),
         ] {
             let payload = json!({ "type": "block_delta", "index": 0, "delta": delta });
-            assert_eq!(from_run(source(), "block_delta", &payload), None);
+            assert_eq!(body_of(source(), "block_delta", &payload), None);
         }
     }
 
@@ -369,16 +423,16 @@ mod tests {
             "unknown",
             "something_new",
         ] {
-            assert_eq!(from_run(source(), kind, &anything), None, "{kind}");
+            assert_eq!(body_of(source(), kind, &anything), None, "{kind}");
         }
         // A user's turn replayed as a message is not the model's.
-        assert_eq!(from_run(source(), "message", &anything), None);
+        assert_eq!(body_of(source(), "message", &anything), None);
     }
 
     #[test]
     fn a_failed_run_says_only_that_it_failed() {
         let payload = json!({ "message": "401 from https://api.provider.example: bad key sk-123" });
-        let body = from_run(source(), KIND_RUN_ERROR, &payload).unwrap();
+        let body = body_of(source(), KIND_RUN_ERROR, &payload).unwrap();
         let wire = wire(body);
         assert_eq!(
             wire,
@@ -386,7 +440,7 @@ mod tests {
         );
         assert!(!wire.to_string().contains("sk-123"));
         assert_eq!(
-            from_run(source(), KIND_RUN_INTERRUPTED, &Value::Null),
+            body_of(source(), KIND_RUN_INTERRUPTED, &Value::Null),
             Some(Body::RunEnd {
                 source: source(),
                 outcome: Outcome::Stopped
@@ -399,12 +453,12 @@ mod tests {
         let call =
             json!({ "type": "tool_call", "id": "toolu_9", "name": "lookup", "input": { "q": 2 } });
         assert_eq!(
-            wire(from_run(source(), "tool_call", &call).unwrap()),
+            wire(body_of(source(), "tool_call", &call).unwrap()),
             json!({ "v": 1, "type": "tool_use", "session_id": Uuid::from_u128(1), "name": "lookup", "input": { "q": 2 } })
         );
         let result = json!({ "type": "tool_result", "id": "toolu_9", "name": "lookup", "content": "/etc/passwd", "isError": true });
         assert_eq!(
-            wire(from_run(source(), "tool_result", &result).unwrap()),
+            wire(body_of(source(), "tool_result", &result).unwrap()),
             json!({ "v": 1, "type": "tool_result", "session_id": Uuid::from_u128(1), "name": "lookup", "is_error": true })
         );
     }
@@ -415,17 +469,12 @@ mod tests {
             session_id: Uuid::from_u128(2),
             parent_session_id: Some(Uuid::from_u128(1)),
         };
-        let event = Event::new(Body::ToolCall {
-            source: child,
-            call_id: "c1".into(),
-            name: "lookup".into(),
-            input: json!({ "q": 3 }),
-        });
+        let event = Event::tool_call(child, "c1".into(), "lookup".into(), json!({ "q": 3 }));
         assert_eq!(event.name(), "tool_call");
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
             json!({
-                "v": 1, "type": "tool_call",
+                "v": 1, "type": "tool_call", "event_id": event.event_id.unwrap(),
                 "session_id": Uuid::from_u128(2), "parent_session_id": Uuid::from_u128(1),
                 "call_id": "c1", "name": "lookup", "input": { "q": 3 },
             })
@@ -443,5 +492,56 @@ mod tests {
             }),
             json!({ "v": 1, "type": "lagged", "missed": 4 })
         );
+    }
+
+    #[test]
+    fn an_event_id_follows_from_the_run_event_alone() {
+        let delta =
+            json!({ "type": "block_delta", "index": 0, "delta": { "type": "text", "text": "Hi" } });
+        let run = Uuid::from_u128(7);
+        let id = |run, seq, kind: &str, payload: &Value| {
+            from_run(source(), run, seq, kind, payload)
+                .unwrap()
+                .event_id
+                .unwrap()
+        };
+        let first = id(run, 4, "block_delta", &delta);
+        // Pinned: apps remember ids, so a change to how they are derived
+        // would make an old event look new.
+        assert_eq!(first.to_string(), "9b1fbb58-82c1-5a86-8316-e33ee99a255b");
+        assert_eq!(first, id(run, 4, "block_delta", &delta));
+        assert_ne!(first, id(run, 5, "block_delta", &delta));
+        assert_ne!(first, id(Uuid::from_u128(8), 4, "block_delta", &delta));
+        // A failed run's terminal may take the seq an unstored delta used.
+        assert_ne!(first, id(run, 4, KIND_RUN_ERROR, &Value::Null));
+    }
+
+    #[test]
+    fn a_tool_call_s_id_follows_from_its_session_and_call_id() {
+        let id = |session: u128, call: &str| {
+            let source = Source {
+                session_id: Uuid::from_u128(session),
+                parent_session_id: None,
+            };
+            Event::tool_call(source, call.into(), "lookup".into(), Value::Null).event_id
+        };
+        assert_eq!(id(1, "c1"), id(1, "c1"));
+        assert_ne!(id(1, "c1"), id(1, "c2"));
+        assert_ne!(id(1, "c1"), id(2, "c1"));
+    }
+
+    #[test]
+    fn events_about_a_connection_have_no_id() {
+        for body in [
+            Body::Lagged {
+                session_id: None,
+                missed: 1,
+            },
+            Body::StreamEnd {
+                reason: EndReason::TokenExpired,
+            },
+        ] {
+            assert_eq!(Event::new(body).event_id, None);
+        }
     }
 }

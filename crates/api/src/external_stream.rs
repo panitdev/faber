@@ -68,7 +68,7 @@ const MAX_DEPTH: i32 = 64;
 #[derive(Clone, Debug)]
 struct Tagged {
     root: Option<Uuid>,
-    body: Body,
+    event: Event,
 }
 
 /// Where a session sits: its project, the session that spawned it, and the
@@ -277,9 +277,9 @@ impl ExternalStreams {
             sender
         };
         let source = lineage.source();
-        let tag = |body| Tagged {
+        let tag = |event| Tagged {
             root: Some(lineage.root),
-            body,
+            event,
         };
         loop {
             // Every stream of the project closed: carry on into the channel
@@ -289,15 +289,17 @@ impl ExternalStreams {
             }
             match tokio::time::timeout(FORWARD_IDLE, receiver.recv()).await {
                 Ok(Ok(event)) => {
-                    if let Some(body) = from_run(source, &event.kind, &event.payload) {
-                        let _ = sender.send(tag(body));
+                    let mapped =
+                        from_run(source, event.run_id, event.seq, &event.kind, &event.payload);
+                    if let Some(mapped) = mapped {
+                        let _ = sender.send(tag(mapped));
                     }
                 }
                 Ok(Err(RecvError::Lagged(missed))) => {
-                    let _ = sender.send(tag(Body::Lagged {
+                    let _ = sender.send(tag(Event::new(Body::Lagged {
                         session_id: Some(lineage.session),
                         missed,
-                    }));
+                    })));
                 }
                 Ok(Err(RecvError::Closed)) => break,
                 Err(_idle) => {
@@ -360,9 +362,9 @@ impl ExternalStreams {
         if let Some(sender) = self.sender_of(project) {
             let _ = sender.send(Tagged {
                 root: None,
-                body: Body::StreamEnd {
+                event: Event::new(Body::StreamEnd {
                     reason: EndReason::ProjectRetired,
-                },
+                }),
             });
         }
     }
@@ -372,12 +374,7 @@ fn publish_call(sender: &broadcast::Sender<Tagged>, lineage: &Lineage, call: Too
     sender
         .send(Tagged {
             root: Some(lineage.root),
-            body: Body::ToolCall {
-                source: lineage.source(),
-                call_id: call.call_id,
-                name: call.name,
-                input: call.input,
-            },
+            event: Event::tool_call(lineage.source(), call.call_id, call.name, call.input),
         })
         .is_ok()
 }
@@ -430,20 +427,22 @@ fn events(
         let _watch = watch;
         loop {
             let next = liveness.next_check();
-            let body = tokio::select! {
+            let event = tokio::select! {
                 got = receiver.recv() => match got {
-                    Ok(tagged) if scope.admits(&tagged) => tagged.body,
+                    Ok(tagged) if scope.admits(&tagged) => tagged.event,
                     Ok(_) => continue,
-                    Err(RecvError::Lagged(missed)) => Body::Lagged { session_id: None, missed },
+                    Err(RecvError::Lagged(missed)) => {
+                        Event::new(Body::Lagged { session_id: None, missed })
+                    }
                     Err(RecvError::Closed) => break,
                 },
                 () = tokio::time::sleep_until(next) => match liveness.check().await {
                     None => continue,
-                    Some(reason) => Body::StreamEnd { reason },
+                    Some(reason) => Event::new(Body::StreamEnd { reason }),
                 },
             };
-            let ends = matches!(body, Body::StreamEnd { .. });
-            yield Event::new(body);
+            let ends = matches!(event.body, Body::StreamEnd { .. });
+            yield event;
             if ends {
                 break;
             }
@@ -727,17 +726,23 @@ mod tests {
             session_id: child,
             parent_session_id: Some(parent),
         };
+        // Both streams name an event alike, by an id of its own.
+        let mut ids = HashSet::new();
         for stream in [&mut everything, &mut parents] {
             let delta = next(stream).await.unwrap();
+            let id = delta.event_id.unwrap();
+            ids.insert(id);
             assert_eq!(
                 serde_json::to_value(&delta).unwrap(),
                 json!({
-                    "v": 1, "type": "text_delta", "text": "Hi",
+                    "v": 1, "type": "text_delta", "text": "Hi", "event_id": id,
                     "session_id": child, "parent_session_id": parent,
                 })
             );
+            let end = next(stream).await.unwrap();
+            ids.insert(end.event_id.unwrap());
             assert_eq!(
-                next(stream).await.unwrap().body,
+                end.body,
                 Body::RunEnd {
                     source,
                     outcome: Outcome::Finished
@@ -745,6 +750,7 @@ mod tests {
             );
             quiet(stream).await;
         }
+        assert_eq!(ids.len(), 2);
         quiet(&mut strangers).await;
     }
 
