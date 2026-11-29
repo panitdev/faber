@@ -38,6 +38,7 @@ use diesel::sql_types::{Array, BigInt, Text, Uuid as SqlUuid};
 use diesel_async::scoped_futures::ScopedFutureExt as _;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::Serialize;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{ApiResult, AppError};
@@ -54,36 +55,42 @@ const SETTLE_SECS: i64 = 60;
 const MAX_DEPTH: i32 = 64;
 
 /// One page of what a session has stored.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = EventPage)]
 pub struct Page {
-    /// The session and the subagents under it, each with how its runs stand
-    /// as of this page.
+    /// The session and its subagents, each with the status of its runs as of
+    /// this page.
     pub sessions: Vec<SessionStatus>,
     pub events: Vec<Event>,
     /// Where to read from next, whether or not there is more now.
     pub cursor: String,
-    /// Whether rows stored by now are left to read. A page may hold fewer
-    /// events than were asked for, or none, and still have more after it.
+    /// Whether there is more to read now. A page may hold fewer events than
+    /// you asked for, or none, and still have more after it.
     pub has_more: bool,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+/// A session and the status of its runs.
+#[derive(Debug, PartialEq, Serialize, ToSchema)]
 pub struct SessionStatus {
     #[serde(flatten)]
     pub source: Source,
     pub status: Status,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// The status of a session's runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = RunStatus)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// No run yet.
     Idle,
     /// A run has not ended.
     Running,
-    /// How the latest run ended, as [`Outcome`] says.
+    /// The latest run finished.
     Finished,
+    /// The latest run failed.
     Failed,
+    /// The latest run was stopped.
     Stopped,
 }
 

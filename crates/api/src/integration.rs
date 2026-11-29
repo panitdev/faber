@@ -24,6 +24,7 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use plugin::manifest::{ToolDefinition, check_tools};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{ApiResult, AppError};
@@ -64,16 +65,21 @@ impl Default for ToolTimeouts {
 /// (`integration__<name>`), which is what their length is checked against.
 const NAME_PREFIX: &str = crate::remote_tools::ID;
 
-/// One tool of an app's toolset: the same fields a plugin manifest declares,
-/// plus how long a call may wait for the app.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One of your app's tools. **Deprecated:** use an MCP server.
+// The same fields a plugin manifest declares, plus how long a call may wait
+// for the app.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationTool {
+    /// A name unique in the toolset.
     pub name: String,
+    /// What the tool does, as the model reads it.
     pub description: String,
+    /// The JSON Schema object of the tool's input.
+    #[schema(value_type = Object)]
     pub input_schema: Value,
-    /// Seconds. The default of [`ToolTimeouts`] when absent, at most its
-    /// max.
+    /// How many seconds a call waits for your result. By default 60, and at
+    /// most 600, unless the Faber deployment sets other values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 }

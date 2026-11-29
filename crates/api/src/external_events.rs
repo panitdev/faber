@@ -42,6 +42,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::run::{KIND_INPUT, KIND_RUN_END, KIND_RUN_ERROR, KIND_RUN_INTERRUPTED};
@@ -55,11 +56,17 @@ pub const VERSION: u32 = 1;
 const RUN_EVENT_IDS: Uuid = Uuid::from_u128(0x6f1c0b5e_8a2d_4e7b_9c41_2b7d5a0e93f4);
 const TOOL_CALL_IDS: Uuid = Uuid::from_u128(0xd3a97e12_4c58_4b06_8f2a_71e9c4b05d6a);
 
-/// One event as the app reads it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// One event. Ignore fields and event types you do not know: adding one does
+/// not change the version.
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
 pub struct Event {
+    /// The version of the event format.
     pub v: u32,
+    /// Absent on `lagged` and `stream_end`. The same event has the same id on
+    /// every stream and in stored events, so use it to skip duplicates. Ids
+    /// have no order.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub event_id: Option<Uuid>,
     #[serde(flatten)]
     pub body: Body,
@@ -97,20 +104,24 @@ impl Event {
 }
 
 /// Which session an event is about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = EventSource)]
 pub struct Source {
     pub session_id: Uuid,
-    /// The session that spawned this one, for a subagent. Absent for a
-    /// session the app opened.
+    /// For a subagent, the session that spawned it. Absent for a session your
+    /// app opened.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub parent_session_id: Option<Uuid>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// What happened, told apart by `type`.
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
+#[schema(as = EventBody)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Body {
-    /// What was said into the session to start a run: the app's message, or
-    /// for a subagent what its parent asked of it. Text only.
+    /// What started a run: your message, or for a subagent what its parent
+    /// asked of it. Text only.
     Input {
         #[serde(flatten)]
         source: Source,
@@ -128,8 +139,8 @@ pub enum Body {
         source: Source,
         content: Vec<Block>,
     },
-    /// The agent started using a tool, any tool. Informational: only
-    /// [`Body::ToolCall`] asks the app to do something.
+    /// The agent started using a tool. This is only for information: act on
+    /// `tool_call`.
     ToolUse {
         #[serde(flatten)]
         source: Source,
@@ -149,10 +160,11 @@ pub enum Body {
         source: Source,
         outcome: Outcome,
     },
-    /// The agent called one of the app's tools, and waits for the app's
-    /// answer through the tool-results route, quoting `call_id`.
-    /// `session_id` is the session whose agent called it, a subagent's own
-    /// for a subagent's call.
+    /// **Deprecated**, along with the tools set by `PUT …/tools`.
+    ///
+    /// The agent called one of your tools. Answer it through the tool-results
+    /// route with `call_id`. `session_id` is the session whose agent made the
+    /// call.
     ToolCall {
         #[serde(flatten)]
         source: Source,
@@ -160,11 +172,12 @@ pub enum Body {
         name: String,
         input: Value,
     },
-    /// Events were dropped because this stream, or the session named, fell
-    /// too far behind. What was missed is not sent again; a tool call among
-    /// it ends as one the app did not answer.
+    /// Events were dropped because this stream, or the session named, fell too
+    /// far behind. They are not sent again. A tool call among them ends as
+    /// unanswered.
     Lagged {
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[schema(nullable = false)]
         session_id: Option<Uuid>,
         missed: u64,
     },
@@ -189,30 +202,35 @@ impl Body {
 }
 
 /// A block of a model's message.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
+#[schema(as = MessageBlock)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
     Text { text: String },
     ToolUse { name: String, input: Value },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = RunOutcome)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// The run did what it set out to.
     Finished,
     /// The run broke.
     Failed,
-    /// Someone stopped it: the app archived the session, or a parent stopped
-    /// its subagent.
+    /// It was stopped: your app archived the session, or a parent stopped its
+    /// subagent.
     Stopped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// Why a stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = StreamEndReason)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
-    /// The project was retired: the user disconnected the app, or the app
-    /// went unused too long. Reconnecting will not bring it back.
+    /// The project was retired: the user disconnected your app, or it went
+    /// unused too long. Reconnecting does not bring it back.
     ProjectRetired,
     /// The access token the stream was opened with expired. Open the stream
     /// again with a fresh one.

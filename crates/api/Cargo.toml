@@ -78,6 +78,8 @@ surge = { git = "https://github.com/panitdev/surge", rev = "133350d0034039d7b7f8
   "router",
   "resource-server",
 ] }
+utoipa = { version = "6", features = ["uuid"] }
+utoipa-axum = "0.3"
 
 [dev-dependencies]
 # An MCP server for the MCP connections' database tests.

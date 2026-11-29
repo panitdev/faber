@@ -29,23 +29,26 @@ use axum::{
     extract::{FromRequestParts, Path, Query, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::get,
 };
 use moka::future::Cache;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use surge::resource::{
     AccessToken, ResourceClaims, ResourceServer, ResourceServerConfig, ScopeGuard, require_scope,
 };
 use tokio::sync::OnceCell;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
     auth::SurgeIdentity,
     config::ExternalSettings,
     error::AppError,
-    external_events, external_history, external_sessions, external_stream, integration, managed,
-    mcp_connections, model_choice,
+    external_events, external_history,
+    external_openapi::{ErrorBody, OAuthErrorBody},
+    external_sessions, external_stream, integration, managed, mcp_connections, model_choice,
     models::{now_epoch, user::User},
     plugins::daemon::BindingKey,
     remote_tools,
@@ -336,53 +339,74 @@ fn misconfigured() -> Response {
 
 /// The routes under `/external/v1`. Every one of them is behind the guard.
 pub fn v1_routes() -> Router<AppState> {
-    Router::new()
-        .route("/project", get(project))
-        .route("/models", get(models))
-        .route("/projects/{id}/tools", put(put_tools))
-        .route("/projects/{id}/sessions", post(open_session))
-        .route("/projects/{id}/sessions/{sid}/messages", post(send_message))
-        .route("/projects/{id}/sessions/{sid}", delete(archive_session))
-        .route("/projects/{id}/stream", get(project_stream))
-        .route("/projects/{id}/sessions/{sid}/events", get(session_events))
-        .route("/projects/{id}/sessions/{sid}/stream", get(session_stream))
-        .route(
-            "/projects/{id}/sessions/{sid}/tool-results/{call_id}",
-            post(tool_result),
-        )
+    v1().split_for_parts().0
 }
 
-/// The body of `POST /external/v1/projects/{id}/sessions`. The key travels
-/// here, never in a path, because it may hold `/`, `?`, `#` and spaces.
-#[derive(Deserialize)]
+/// The routes with what each one documents. The router and the OpenAPI
+/// document are both made from this list, so neither can have a route the
+/// other lacks.
+// `#[deprecated]` on a handler is what marks its operation deprecated in the
+// document. The route is still served.
+#[allow(deprecated)]
+pub fn v1() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(project))
+        .routes(routes!(models))
+        .routes(routes!(put_tools))
+        .routes(routes!(open_session))
+        .routes(routes!(send_message))
+        .routes(routes!(archive_session))
+        .routes(routes!(project_stream))
+        .routes(routes!(session_events))
+        .routes(routes!(session_stream))
+        .routes(routes!(tool_result))
+}
+
+/// The session to open.
+// The key travels here, never in a path, because it may hold `/`, `?`, `#`
+// and spaces.
+#[derive(Deserialize, ToSchema)]
 struct OpenSession {
+    /// Your own name for the session: 1 to 128 bytes of printable ASCII.
+    /// Opening a key again returns the same session.
     key: String,
-    /// Sent into the session once it is open, starting a run. Needs
-    /// `models:use` and `model`.
+    /// A message to send once the session is open, which starts a run. Needs
+    /// the `models:use` scope and `model`. It is sent on every call, so an app
+    /// that may retry should send it to `…/messages` with a `dedupe_id`.
     #[serde(default)]
     message: Option<String>,
+    /// A model alias from `GET /external/v1/models`. Required with `message`.
     #[serde(default)]
     model: Option<String>,
+    /// One of the `efforts` listed for `model`. Omit it for the model's
+    /// default.
     #[serde(default)]
     effort: Option<String>,
-    /// The app's MCP server, whose tools the session's runs get. Replaces
-    /// the one the app supplied for this session before; absent leaves it.
+    /// Your MCP server, whose tools the session's runs get. It replaces the
+    /// one given earlier for this session. Omit it to keep that one.
     #[serde(default)]
+    #[schema(nullable = false)]
     mcp: Option<SuppliedMcp>,
 }
 
-/// An app's MCP server for a session. No `Debug`: it holds the token.
-#[derive(Deserialize)]
+/// Your MCP server for a session.
+// No `Debug`: it holds the token.
+#[derive(Deserialize, ToSchema)]
 struct SuppliedMcp {
+    /// A public `https` URL of a streamable HTTP MCP server, up to 2048 bytes.
     url: String,
-    /// Sent to the server as `Authorization: Bearer <token>`.
+    /// Sent to your server as `Authorization: Bearer <token>`. Up to 8 KiB of
+    /// printable ASCII without spaces.
     token: String,
 }
 
-/// The body of `POST …/sessions/{sid}/messages`.
-#[derive(Deserialize)]
+/// A message to send into a session.
+#[derive(Deserialize, ToSchema)]
 struct SendMessage {
+    /// The text, up to 8 KiB.
     message: String,
+    /// An id of your choosing, 1 to 128 bytes of printable ASCII. A message
+    /// whose id the session has already recorded changes nothing.
     #[serde(default)]
     dedupe_id: Option<String>,
     #[serde(flatten)]
@@ -390,19 +414,67 @@ struct SendMessage {
 }
 
 /// What a tool result carries: plain text, or a list of content blocks.
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 #[serde(untagged)]
 enum ResultContent {
     Text(String),
     Blocks(Vec<plugin::Content>),
 }
 
-/// The body of `POST …/sessions/{sid}/tool-results/{call_id}`.
-#[derive(Deserialize)]
+/// Your result for a tool call, up to 64 KiB of text.
+#[derive(Deserialize, ToSchema)]
 struct ToolResultBody {
     content: ResultContent,
+    /// Whether the result reports that the tool failed.
     #[serde(default)]
     is_error: bool,
+}
+
+/// The project your app manages for the user.
+#[derive(Serialize, ToSchema)]
+struct ProjectBody {
+    /// The id to use in project paths.
+    id: Uuid,
+}
+
+/// The user's models.
+#[derive(Serialize, ToSchema)]
+struct ModelList {
+    models: Vec<model_choice::ExternalModel>,
+}
+
+/// The toolset now stored.
+#[derive(Serialize, ToSchema)]
+struct ReplacedTools {
+    /// The version of the toolset.
+    version: String,
+    /// `false` when the toolset was already the same, so nothing changed.
+    changed: bool,
+}
+
+/// An open session.
+#[derive(Serialize, ToSchema)]
+struct OpenedSession {
+    /// The session id.
+    #[schema(format = "uuid")]
+    id: String,
+    /// Whether this call created the session.
+    created: bool,
+}
+
+/// An accepted message.
+#[derive(Serialize, ToSchema)]
+struct SentMessage {
+    /// Whether the `dedupe_id` was already recorded, so nothing changed.
+    duplicate: bool,
+}
+
+/// An accepted tool result.
+#[derive(Serialize, ToSchema)]
+struct TakenResult {
+    /// `true` when the call had already ended, so the result was told to the
+    /// session as a notice.
+    late: bool,
 }
 
 fn model_required() -> AppError {
@@ -472,11 +544,30 @@ fn first_run<'a>(
     )))
 }
 
-/// `POST /external/v1/projects/{id}/sessions`: get-or-create the session the
-/// key names, answering its id and whether this call made it. With a
-/// `message`, the message is then sent as `POST …/messages` would send it,
-/// on every call: an app that may retry should open without one and send it
-/// with a dedupe id.
+/// Open a session
+///
+/// Returns the session that `key` names, creating it if there is none. With a
+/// `message`, also sends it, which starts a run.
+// The message is sent as `POST …/messages` would send it, without a dedupe
+// id.
+#[utoipa::path(
+    post,
+    path = "/projects/{id}/sessions",
+    tag = "Sessions",
+    params(
+        ("id" = Uuid, Path, description = "The project id from `GET /external/v1/project`."),
+    ),
+    request_body = OpenSession,
+    security(("accessToken" = ["projects:use"])),
+    responses(
+        (status = 200, description = "The session is open.", body = OpenedSession),
+        (status = 403, description = "A `message` was given without the `models:use` scope (`models_scope_required`).", body = OAuthErrorBody),
+        (status = 404, description = "The project is not your app’s.", body = ErrorBody),
+        (status = 409, description = "`session_archived`: the session was archived before the message arrived.", body = ErrorBody),
+        (status = 422, description = "`invalid_key`, `invalid_mcp`, `model_required`, `unknown_model`, `invalid_effort`, `empty_message` or `message_too_large`.", body = ErrorBody),
+        (status = 429, description = "`session_limit` or `busy`.", body = ErrorBody),
+    )
+)]
 async fn open_session(
     State(state): State<AppState>,
     caller: ExternalCaller,
@@ -547,17 +638,40 @@ async fn open_session(
                 .map_err(IntoResponse::into_response)?;
         }
         Ok::<_, Response>(
-            Json(json!({ "id": opened.id, "created": opened.created })).into_response(),
+            Json(OpenedSession {
+                id: opened.id,
+                created: opened.created,
+            })
+            .into_response(),
         )
     }
     .await;
     result.unwrap_or_else(|response| response)
 }
 
-/// `POST …/sessions/{sid}/messages`: accepts a message for a session this
-/// app opened, answering once it is durably written. A `dedupe_id` already
-/// sent to this session answers the same and changes nothing. The run uses
-/// the model the message names.
+/// Send a message
+///
+/// Records the message and starts a run on the model it names. Needs the
+/// `models:use` scope. Use the same `dedupe_id` when you retry.
+#[utoipa::path(
+    post,
+    path = "/projects/{id}/sessions/{sid}/messages",
+    tag = "Sessions",
+    params(
+        ("id" = Uuid, Path, description = "The project id from `GET /external/v1/project`."),
+        ("sid" = Uuid, Path, description = "The id of a session your app opened."),
+    ),
+    request_body = SendMessage,
+    security(("accessToken" = ["projects:use", "models:use"])),
+    responses(
+        (status = 202, description = "The message is recorded.", body = SentMessage),
+        (status = 403, description = "The token lacks the `models:use` scope (`models_scope_required`).", body = OAuthErrorBody),
+        (status = 404, description = "The project or session is not one of your app’s.", body = ErrorBody),
+        (status = 409, description = "`session_archived`: open the key again for a new session.", body = ErrorBody),
+        (status = 422, description = "`unknown_model`, `invalid_effort`, `empty_message` or `message_too_large`.", body = ErrorBody),
+        (status = 429, description = "`busy`: retry shortly with the same `dedupe_id`.", body = ErrorBody),
+    )
+)]
 async fn send_message(
     _scope: ModelsUse,
     State(state): State<AppState>,
@@ -583,16 +697,33 @@ async fn send_message(
     match result {
         Ok(accepted) => (
             StatusCode::ACCEPTED,
-            Json(json!({ "duplicate": !accepted })),
+            Json(SentMessage {
+                duplicate: !accepted,
+            }),
         )
             .into_response(),
         Err(error) => error.into_response(),
     }
 }
 
-/// `DELETE …/sessions/{sid}`: archives a session this app opened. Soft, and
-/// idempotent: archiving an archived session answers the same. Opening its
-/// key again makes a new session.
+/// Archive a session
+///
+/// Archiving an archived session also succeeds. Opening its key again creates
+/// a new session.
+#[utoipa::path(
+    delete,
+    path = "/projects/{id}/sessions/{sid}",
+    tag = "Sessions",
+    params(
+        ("id" = Uuid, Path, description = "The project id from `GET /external/v1/project`."),
+        ("sid" = Uuid, Path, description = "The id of a session your app opened."),
+    ),
+    security(("accessToken" = ["projects:use"])),
+    responses(
+        (status = 204, description = "The session is archived."),
+        (status = 404, description = "The project or session is not one of your app’s.", body = ErrorBody),
+    )
+)]
 async fn archive_session(
     State(state): State<AppState>,
     caller: ExternalCaller,
@@ -609,12 +740,32 @@ async fn archive_session(
     }
 }
 
-/// `POST …/sessions/{sid}/tool-results/{call_id}`: the app's result for a
-/// `tool_call` event. `sid` is the event's `session_id`, or the session the
-/// app opened that it is under. A call still waiting takes it as its result;
-/// one that already ended, timed out or interrupted, has it told to the
-/// session instead, and answers `late`. An id that is not a call of that
-/// session is a 404, and a call already answered a 409.
+/// Answer a tool call
+///
+/// Serve your tools from an MCP server instead, and pass it as `mcp` when you
+/// open a session.
+///
+/// Gives your result for a `tool_call` event. If the call has already ended,
+/// the result is told to the session as a notice and `late` is `true`.
+#[utoipa::path(
+    post,
+    path = "/projects/{id}/sessions/{sid}/tool-results/{call_id}",
+    tag = "Tools",
+    params(
+        ("id" = Uuid, Path, description = "The project id from `GET /external/v1/project`."),
+        ("sid" = Uuid, Path, description = "The `session_id` of the `tool_call` event, or the session your app opened above it."),
+        ("call_id" = String, Path, description = "The `call_id` of the `tool_call` event."),
+    ),
+    request_body = ToolResultBody,
+    security(("accessToken" = ["projects:use"])),
+    responses(
+        (status = 200, description = "The result is accepted.", body = TakenResult),
+        (status = 404, description = "No such call in this session, or the project is not your app’s.", body = ErrorBody),
+        (status = 409, description = "`already_answered`.", body = ErrorBody),
+        (status = 413, description = "`result_too_large`.", body = ErrorBody),
+    )
+)]
+#[deprecated]
 async fn tool_result(
     State(state): State<AppState>,
     caller: ExternalCaller,
@@ -653,14 +804,33 @@ async fn tool_result(
     }
     .await;
     match result {
-        Ok(taken) => Json(json!({ "late": taken == remote_tools::Taken::Late })).into_response(),
+        Ok(taken) => Json(TakenResult {
+            late: taken == remote_tools::Taken::Late,
+        })
+        .into_response(),
         Err(error) => error.into_response(),
     }
 }
 
-/// `GET /external/v1/projects/{id}/stream`: server-sent events of every
-/// session of the project, subagents included, each tagged with its session.
-/// While one is open the app counts as there to answer its tool calls.
+/// Stream a project's events
+///
+/// Server-sent events of every session in the project, subagents included. A
+/// keep-alive is sent every 15 seconds. The stream ends before the access
+/// token expires.
+// While one is open the app counts as there to answer its tool calls.
+#[utoipa::path(
+    get,
+    path = "/projects/{id}/stream",
+    tag = "Events",
+    params(
+        ("id" = Uuid, Path, description = "The project id from `GET /external/v1/project`."),
+    ),
+    security(("accessToken" = ["projects:use"])),
+    responses(
+        (status = 200, description = "A server-sent event stream. The `data` of each event is one `Event` as JSON, and the SSE event name is its `type`.", content_type = "text/event-stream", body = external_events::Event),
+        (status = 404, description = "The project is not your app’s.", body = ErrorBody),
+    )
+)]
 async fn project_stream(
     State(state): State<AppState>,
     caller: ExternalCaller,
@@ -672,8 +842,25 @@ async fn project_stream(
     }
 }
 
-/// `GET …/sessions/{sid}/stream`: server-sent events of one session the app
-/// opened, and of the subagents under it, tagged with their own session ids.
+/// Stream a session's events
+///
+/// Server-sent events of one session your app opened and of the subagents
+/// under it. A keep-alive is sent every 15 seconds. The stream ends before the
+/// access token expires.
+#[utoipa::path(
+    get,
+    path = "/projects/{id}/sessions/{sid}/stream",
+    tag = "Events",
+    params(
+        ("id" = Uuid, Path, description = "The project id from `GET /external/v1/project`."),
+        ("sid" = Uuid, Path, description = "The id of a session your app opened."),
+    ),
+    security(("accessToken" = ["projects:use"])),
+    responses(
+        (status = 200, description = "A server-sent event stream. The `data` of each event is one `Event` as JSON, and the SSE event name is its `type`.", content_type = "text/event-stream", body = external_events::Event),
+        (status = 404, description = "The project or session is not one of your app’s.", body = ErrorBody),
+    )
+)]
 async fn session_stream(
     State(state): State<AppState>,
     caller: ExternalCaller,
@@ -699,16 +886,35 @@ async fn session_stream(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct EventsQuery {
-    /// The `cursor` of an earlier answer; absent reads from the start.
+    /// The `cursor` of an earlier response. Omit it to read from the start.
     after: Option<String>,
+    /// How many events to return at most: 100 by default, up to 500.
     limit: Option<i64>,
 }
 
-/// `GET …/sessions/{sid}/events`: what a session this app opened, and the
-/// subagents under it, have stored, a page at a time, with how their runs
-/// stand. An archived session reads as any other.
+/// Read a session's stored events
+///
+/// One page of the events stored for a session and the subagents under it,
+/// with the status of their runs. Archived sessions can be read too.
+#[utoipa::path(
+    get,
+    path = "/projects/{id}/sessions/{sid}/events",
+    tag = "Events",
+    params(
+        ("id" = Uuid, Path, description = "The project id from `GET /external/v1/project`."),
+        ("sid" = Uuid, Path, description = "The id of a session your app opened."),
+        EventsQuery,
+    ),
+    security(("accessToken" = ["projects:use"])),
+    responses(
+        (status = 200, description = "A page of events.", body = external_history::Page),
+        (status = 404, description = "The project or session is not one of your app’s.", body = ErrorBody),
+        (status = 422, description = "`invalid_cursor`: `after` is not a cursor this route returned.", body = ErrorBody),
+    )
+)]
 async fn session_events(
     State(state): State<AppState>,
     caller: ExternalCaller,
@@ -818,19 +1024,42 @@ impl external_stream::Liveness for StreamLiveness {
     }
 }
 
-/// `GET /external/v1/project`: the project this app manages for the user,
-/// made on the first call. The user never sees it; the app learns its id
-/// here and names it in every later call.
+/// Get your app's project
+///
+/// Returns the project your app manages for the user, creating it on the first
+/// call.
+// The user never sees it.
+#[utoipa::path(
+    get,
+    path = "/project",
+    tag = "Projects",
+    security(("accessToken" = ["projects:use"])),
+    responses(
+        (status = 200, description = "The project.", body = ProjectBody),
+    )
+)]
 async fn project(State(state): State<AppState>, caller: ExternalCaller) -> Response {
     match managed_project(&state, &caller).await {
-        Ok(found) => Json(json!({ "id": found.id })).into_response(),
+        Ok(found) => Json(ProjectBody { id: found.id }).into_response(),
         Err(response) => response,
     }
 }
 
-/// `GET /external/v1/models`: the user's model aliases, and the thinking
-/// efforts each takes, for the app to name when it starts a run. Never the
-/// provider, endpoint or credential behind an alias.
+/// List models
+///
+/// The user's model aliases and the reasoning efforts each one accepts. Needs
+/// the `models:use` scope.
+// Never the provider, endpoint or credential behind an alias.
+#[utoipa::path(
+    get,
+    path = "/models",
+    tag = "Models",
+    security(("accessToken" = ["projects:use", "models:use"])),
+    responses(
+        (status = 200, description = "The user’s models.", body = ModelList),
+        (status = 403, description = "The token lacks the `models:use` scope (`models_scope_required`).", body = OAuthErrorBody),
+    )
+)]
 async fn models(
     _scope: ModelsUse,
     State(state): State<AppState>,
@@ -842,15 +1071,34 @@ async fn models(
     }
     .await;
     match result {
-        Ok(models) => Json(json!({ "models": models })).into_response(),
+        Ok(models) => Json(ModelList { models }).into_response(),
         Err(error) => error.into_response(),
     }
 }
 
-/// `PUT /external/v1/projects/{id}/tools`: replaces the app's toolset with
-/// the JSON array in the body. Only the app's own managed project for this
-/// user answers; any other id is a 404. A session takes the new tools at its
-/// next run, never during one.
+/// Replace your app's tools
+///
+/// Serve your tools from an MCP server instead, and pass it as `mcp` when you
+/// open a session.
+///
+/// Replaces the whole toolset with the array in the body: up to 64 tools and
+/// 64 KiB. A session uses the new tools from its next run.
+#[utoipa::path(
+    put,
+    path = "/projects/{id}/tools",
+    tag = "Tools",
+    params(
+        ("id" = Uuid, Path, description = "The project id from `GET /external/v1/project`."),
+    ),
+    request_body = Vec<integration::IntegrationTool>,
+    security(("accessToken" = ["projects:use"])),
+    responses(
+        (status = 200, description = "The toolset is stored.", body = ReplacedTools),
+        (status = 404, description = "The project is not your app’s.", body = ErrorBody),
+        (status = 422, description = "`tools-invalid`: `errors` lists each problem.", body = ErrorBody),
+    )
+)]
+#[deprecated]
 async fn put_tools(
     State(state): State<AppState>,
     caller: ExternalCaller,
@@ -872,10 +1120,10 @@ async fn put_tools(
     }
     .await;
     match result {
-        Ok(replaced) => Json(json!({
-            "version": replaced.version,
-            "changed": replaced.changed,
-        }))
+        Ok(replaced) => Json(ReplacedTools {
+            version: replaced.version,
+            changed: replaced.changed,
+        })
         .into_response(),
         Err(error) => error.into_response(),
     }

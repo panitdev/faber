@@ -2,6 +2,9 @@ import { createPress } from "fumapress";
 import { metaSchema, pageSchema } from "fumapress/schema";
 import { defineDocs } from "fumadocs-mdx/macro";
 import { defineI18n } from "fumadocs-core/i18n";
+import { createOpenAPI } from "fumadocs-openapi/server";
+import openapiPlugin from "fumadocs-openapi/press";
+import { OpenAPIPage } from "./src/components/openapi-page";
 import { KoreanCallout, PREFERS_KOREAN_SCRIPT } from "./src/components/korean-callout";
 
 const docs = defineDocs({
@@ -27,13 +30,28 @@ const i18n = defineI18n({
   hideLocale: "default-locale",
 });
 
-export default createPress(docs.toFumadocsSource(), { i18n })
-  .plugins({
+// The API reference. The spec is generated from crates/api, which also holds
+// its descriptions as doc comments: do not edit the JSON by hand. After a
+// change there, run `UPDATE_OPENAPI=1 cargo test -p api openapi`.
+const openapi = createOpenAPI({
+  input: { external: "./openapi/external.json" },
+});
+
+export default createPress(
+  {
+    docs: docs.toFumadocsSource(),
+    // English only; the other languages show the same pages.
+    openapi: await openapi.staticSource({ baseDir: "api", groupBy: "tag" }),
+  },
+  { i18n },
+)
+  .plugins(openapiPlugin({ server: openapi, ClientAPIPage: OpenAPIPage }), {
     name: "korean-callout",
     // English pages open with a note linking to the Korean page, shown only to
     // readers whose browser prefers Korean (see PREFERS_KOREAN_SCRIPT).
     slots({ lang, page }) {
-      if (lang !== "en" || !page) return;
+      // The API reference has no Korean translation.
+      if (lang !== "en" || !page || page.slugs[0] === "api") return;
       const href = this.absoluteUrl(this.localizePath("ko", `/${page.slugs.join("/")}`));
       return [{ name: "korean-callout", region: "body-wrapper", component: KoreanCallout, props: { href } }];
     },

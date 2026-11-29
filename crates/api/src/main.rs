@@ -30,6 +30,7 @@ mod error;
 mod external;
 mod external_events;
 mod external_history;
+mod external_openapi;
 mod external_sessions;
 mod external_stream;
 mod inbox;

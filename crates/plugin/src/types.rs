@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use utoipa::ToSchema;
 
 /// JSON text in the WIT; parsed here, because the core checks it parses.
 pub type Json = Value;
@@ -19,8 +20,10 @@ pub enum Role {
     System,
 }
 
-/// The plugin-safe subset of `llm::ContentBlock`. Grows only after `llm` does.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A block of content.
+// The plugin-safe subset of `llm::ContentBlock`. Grows only after `llm` does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[schema(as = ContentBlock)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Content {
     Text { text: String },

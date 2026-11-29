@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -26,31 +27,33 @@ use crate::{
     schema::models,
 };
 
-/// The model a request names for the run it starts. Meant to be embedded in
-/// the bodies of the routes that start runs.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// The model for a run.
+// Meant to be embedded in the bodies of the routes that start runs.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
 pub struct ModelChoice {
-    /// One of the user's model aliases, as `GET /external/v1/models` lists
-    /// them.
+    /// A model alias from `GET /external/v1/models`.
     pub model: String,
-    /// One of the values the listing gives for this alias. Absent leaves the
-    /// model's own default. Kept as text rather than parsed by serde, so that
-    /// a bad value is refused with `invalid_effort` rather than as a body that
-    /// does not parse.
+    /// One of the `efforts` listed for the alias. Omit it for the model's
+    /// default.
+    // Kept as text rather than parsed by serde, so that a bad value is refused
+    // with `invalid_effort` rather than as a body that does not parse.
     #[serde(default)]
     pub effort: Option<String>,
 }
 
-/// One of the user's models, as an app sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One of the user's models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = Model)]
 pub struct ExternalModel {
+    /// The name to send as `model`.
     pub alias: String,
-    /// The values `effort` may take for this alias: `off`, `on` (reason at
-    /// the provider's own effort), then the levels the model offers, lowest
-    /// first. Empty for a model with no thinking control, which takes no
-    /// `effort` at all.
+    /// The values `effort` accepts: `off`, `on` (the provider's own effort),
+    /// then the model's levels from lowest. Empty for a model without
+    /// reasoning control, which accepts no `effort`.
     pub efforts: Vec<&'static str>,
-    /// The level a run gets when `effort` is absent, when the model names one.
+    /// The level used when `effort` is omitted. `null` if the model names
+    /// none.
+    #[schema(required)]
     pub default_effort: Option<&'static str>,
 }
 

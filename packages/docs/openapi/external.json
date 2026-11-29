@@ -1,0 +1,1997 @@
+{
+  "components": {
+    "schemas": {
+      "ContentBlock": {
+        "description": "A block of content.",
+        "oneOf": [
+          {
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "text"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Error": {
+        "description": "Why a request was refused.",
+        "properties": {
+          "code": {
+            "description": "A code to act on, present on the refusals that have one.",
+            "type": "string"
+          },
+          "error": {
+            "description": "A message for a person to read.",
+            "type": "string"
+          },
+          "errors": {
+            "description": "Each problem found, for `tools-invalid`.",
+            "items": {
+              "$ref": "#/components/schemas/ToolProblem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "Event": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EventBody"
+          },
+          {
+            "properties": {
+              "event_id": {
+                "description": "Absent on `lagged` and `stream_end`. The same event has the same id on\nevery stream and in stored events, so use it to skip duplicates. Ids\nhave no order.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "v": {
+                "description": "The version of the event format.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One event. Ignore fields and event types you do not know: adding one does\nnot change the version."
+      },
+      "EventBody": {
+        "description": "What happened, told apart by `type`.",
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              {
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "What started a run: your message, or for a subagent what its parent\nasked of it. Text only.",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "input"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "What started a run: your message, or for a subagent what its parent\nasked of it. Text only."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              {
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A fragment of the text the model is writing, as it writes it.",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "text_delta"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "A fragment of the text the model is writing, as it writes it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              {
+                "properties": {
+                  "content": {
+                    "items": {
+                      "$ref": "#/components/schemas/MessageBlock"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "content"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "One whole message the model wrote, once it is done.",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "message"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "One whole message the model wrote, once it is done."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              {
+                "properties": {
+                  "input": {},
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "input"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "The agent started using a tool. This is only for information: act on\n`tool_call`.",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "tool_use"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "The agent started using a tool. This is only for information: act on\n`tool_call`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              {
+                "properties": {
+                  "is_error": {
+                    "type": "boolean"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "is_error"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A tool the agent used answered.",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "tool_result"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "A tool the agent used answered."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              {
+                "properties": {
+                  "outcome": {
+                    "$ref": "#/components/schemas/RunOutcome"
+                  }
+                },
+                "required": [
+                  "outcome"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A run of the session ended.",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "run_end"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "A run of the session ended."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EventSource"
+              },
+              {
+                "properties": {
+                  "call_id": {
+                    "type": "string"
+                  },
+                  "input": {},
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "call_id",
+                  "name",
+                  "input"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "**Deprecated**, along with the tools set by `PUT …/tools`.\n\nThe agent called one of your tools. Answer it through the tool-results\nroute with `call_id`. `session_id` is the session whose agent made the\ncall.",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "tool_call"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "**Deprecated**, along with the tools set by `PUT …/tools`.\n\nThe agent called one of your tools. Answer it through the tool-results\nroute with `call_id`. `session_id` is the session whose agent made the\ncall."
+          },
+          {
+            "description": "Events were dropped because this stream, or the session named, fell too\nfar behind. They are not sent again. A tool call among them ends as\nunanswered.",
+            "properties": {
+              "missed": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "lagged"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "missed",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The last event of a stream, saying why it ends.",
+            "properties": {
+              "reason": {
+                "$ref": "#/components/schemas/StreamEndReason"
+              },
+              "type": {
+                "enum": [
+                  "stream_end"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "EventPage": {
+        "description": "One page of what a session has stored.",
+        "properties": {
+          "cursor": {
+            "description": "Where to read from next, whether or not there is more now.",
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "description": "Whether there is more to read now. A page may hold fewer events than\nyou asked for, or none, and still have more after it.",
+            "type": "boolean"
+          },
+          "sessions": {
+            "description": "The session and its subagents, each with the status of its runs as of\nthis page.",
+            "items": {
+              "$ref": "#/components/schemas/SessionStatus"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions",
+          "events",
+          "cursor",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "EventSource": {
+        "description": "Which session an event is about.",
+        "properties": {
+          "parent_session_id": {
+            "description": "For a subagent, the session that spawned it. Absent for a session your\napp opened.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "IntegrationTool": {
+        "additionalProperties": false,
+        "description": "One of your app's tools. **Deprecated:** use an MCP server.",
+        "properties": {
+          "description": {
+            "description": "What the tool does, as the model reads it.",
+            "type": "string"
+          },
+          "input_schema": {
+            "description": "The JSON Schema object of the tool's input.",
+            "type": "object"
+          },
+          "name": {
+            "description": "A name unique in the toolset.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "How many seconds a call waits for your result. By default 60, and at\nmost 600, unless the Faber deployment sets other values.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "input_schema"
+        ],
+        "type": "object"
+      },
+      "MessageBlock": {
+        "description": "A block of a model's message.",
+        "oneOf": [
+          {
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "text"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "input": {},
+              "name": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "tool_use"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "input",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Model": {
+        "description": "One of the user's models.",
+        "properties": {
+          "alias": {
+            "description": "The name to send as `model`.",
+            "type": "string"
+          },
+          "default_effort": {
+            "description": "The level used when `effort` is omitted. `null` if the model names\nnone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "efforts": {
+            "description": "The values `effort` accepts: `off`, `on` (the provider's own effort),\nthen the model's levels from lowest. Empty for a model without\nreasoning control, which accepts no `effort`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "alias",
+          "efforts",
+          "default_effort"
+        ],
+        "type": "object"
+      },
+      "ModelChoice": {
+        "description": "The model for a run.",
+        "properties": {
+          "effort": {
+            "description": "One of the `efforts` listed for the alias. Omit it for the model's\ndefault.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "description": "A model alias from `GET /external/v1/models`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      },
+      "ModelList": {
+        "description": "The user's models.",
+        "properties": {
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "models"
+        ],
+        "type": "object"
+      },
+      "OAuthError": {
+        "description": "Why the access token was not accepted.",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "error_description": {
+            "type": "string"
+          },
+          "scope": {
+            "description": "The scopes to request, space-separated.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "OpenSession": {
+        "description": "The session to open.",
+        "properties": {
+          "effort": {
+            "description": "One of the `efforts` listed for `model`. Omit it for the model's\ndefault.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "Your own name for the session: 1 to 128 bytes of printable ASCII.\nOpening a key again returns the same session.",
+            "type": "string"
+          },
+          "mcp": {
+            "$ref": "#/components/schemas/SuppliedMcp",
+            "description": "Your MCP server, whose tools the session's runs get. It replaces the\none given earlier for this session. Omit it to keep that one."
+          },
+          "message": {
+            "description": "A message to send once the session is open, which starts a run. Needs\nthe `models:use` scope and `model`. It is sent on every call, so an app\nthat may retry should send it to `…/messages` with a `dedupe_id`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "description": "A model alias from `GET /external/v1/models`. Required with `message`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "OpenedSession": {
+        "description": "An open session.",
+        "properties": {
+          "created": {
+            "description": "Whether this call created the session.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "The session id.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created"
+        ],
+        "type": "object"
+      },
+      "ProjectBody": {
+        "description": "The project your app manages for the user.",
+        "properties": {
+          "id": {
+            "description": "The id to use in project paths.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "ReplacedTools": {
+        "description": "The toolset now stored.",
+        "properties": {
+          "changed": {
+            "description": "`false` when the toolset was already the same, so nothing changed.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "The version of the toolset.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "changed"
+        ],
+        "type": "object"
+      },
+      "ResultContent": {
+        "description": "What a tool result carries: plain text, or a list of content blocks.",
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "$ref": "#/components/schemas/ContentBlock"
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "RunOutcome": {
+        "description": "How a run ended.",
+        "enum": [
+          "finished",
+          "failed",
+          "stopped"
+        ],
+        "type": "string"
+      },
+      "RunStatus": {
+        "description": "The status of a session's runs.",
+        "enum": [
+          "idle",
+          "running",
+          "finished",
+          "failed",
+          "stopped"
+        ],
+        "type": "string"
+      },
+      "SendMessage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ModelChoice"
+          },
+          {
+            "properties": {
+              "dedupe_id": {
+                "description": "An id of your choosing, 1 to 128 bytes of printable ASCII. A message\nwhose id the session has already recorded changes nothing.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "message": {
+                "description": "The text, up to 8 KiB.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "message"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A message to send into a session."
+      },
+      "SentMessage": {
+        "description": "An accepted message.",
+        "properties": {
+          "duplicate": {
+            "description": "Whether the `dedupe_id` was already recorded, so nothing changed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "duplicate"
+        ],
+        "type": "object"
+      },
+      "SessionStatus": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EventSource"
+          },
+          {
+            "properties": {
+              "status": {
+                "$ref": "#/components/schemas/RunStatus"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A session and the status of its runs."
+      },
+      "StreamEndReason": {
+        "description": "Why a stream ended.",
+        "enum": [
+          "project_retired",
+          "token_expired",
+          "token_inactive",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "SuppliedMcp": {
+        "description": "Your MCP server for a session.",
+        "properties": {
+          "token": {
+            "description": "Sent to your server as `Authorization: Bearer <token>`. Up to 8 KiB of\nprintable ASCII without spaces.",
+            "type": "string"
+          },
+          "url": {
+            "description": "A public `https` URL of a streamable HTTP MCP server, up to 2048 bytes.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "token"
+        ],
+        "type": "object"
+      },
+      "TakenResult": {
+        "description": "An accepted tool result.",
+        "properties": {
+          "late": {
+            "description": "`true` when the call had already ended, so the result was told to the\nsession as a notice.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "late"
+        ],
+        "type": "object"
+      },
+      "ToolProblem": {
+        "description": "A problem with a toolset.",
+        "properties": {
+          "field": {
+            "description": "Where the problem is, such as `tools[0].name`.",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ToolResultBody": {
+        "description": "Your result for a tool call, up to 64 KiB of text.",
+        "properties": {
+          "content": {
+            "$ref": "#/components/schemas/ResultContent"
+          },
+          "is_error": {
+            "description": "Whether the result reports that the tool failed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "accessToken": {
+        "bearerFormat": "JWT",
+        "description": "An OAuth access token for Faber. Every route needs the `projects:use` scope, and routes that use the user's models also need `models:use`.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "title": "Faber external API",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/external/v1/models": {
+      "get": {
+        "description": "The user's model aliases and the reasoning efforts each one accepts. Needs\nthe `models:use` scope.",
+        "operationId": "models",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
+              }
+            },
+            "description": "The user’s models."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `models:use` scope (`models_scope_required`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use",
+              "models:use"
+            ]
+          }
+        ],
+        "summary": "List models",
+        "tags": [
+          "Models"
+        ]
+      }
+    },
+    "/external/v1/project": {
+      "get": {
+        "description": "Returns the project your app manages for the user, creating it on the first\ncall.",
+        "operationId": "project",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectBody"
+                }
+              }
+            },
+            "description": "The project."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `projects:use` scope."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use"
+            ]
+          }
+        ],
+        "summary": "Get your app's project",
+        "tags": [
+          "Projects"
+        ]
+      }
+    },
+    "/external/v1/projects/{id}/sessions": {
+      "post": {
+        "description": "Returns the session that `key` names, creating it if there is none. With a\n`message`, also sends it, which starts a run.",
+        "operationId": "open_session",
+        "parameters": [
+          {
+            "description": "The project id from `GET /external/v1/project`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenSession"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenedSession"
+                }
+              }
+            },
+            "description": "The session is open."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The path, query or JSON body could not be parsed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "A `message` was given without the `models:use` scope (`models_scope_required`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The project is not your app’s."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`session_archived`: the session was archived before the message arrived."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not `application/json`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`invalid_key`, `invalid_mcp`, `model_required`, `unknown_model`, `invalid_effort`, `empty_message` or `message_too_large`. In plain text: A body field is missing or has the wrong type."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`session_limit` or `busy`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use"
+            ]
+          }
+        ],
+        "summary": "Open a session",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/external/v1/projects/{id}/sessions/{sid}": {
+      "delete": {
+        "description": "Archiving an archived session also succeeds. Opening its key again creates\na new session.",
+        "operationId": "archive_session",
+        "parameters": [
+          {
+            "description": "The project id from `GET /external/v1/project`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of a session your app opened.",
+            "in": "path",
+            "name": "sid",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The session is archived."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The path, query or JSON body could not be parsed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `projects:use` scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The project or session is not one of your app’s."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use"
+            ]
+          }
+        ],
+        "summary": "Archive a session",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/external/v1/projects/{id}/sessions/{sid}/events": {
+      "get": {
+        "description": "One page of the events stored for a session and the subagents under it,\nwith the status of their runs. Archived sessions can be read too.",
+        "operationId": "session_events",
+        "parameters": [
+          {
+            "description": "The project id from `GET /external/v1/project`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of a session your app opened.",
+            "in": "path",
+            "name": "sid",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `cursor` of an earlier response. Omit it to read from the start.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "How many events to return at most: 100 by default, up to 500.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventPage"
+                }
+              }
+            },
+            "description": "A page of events."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The path, query or JSON body could not be parsed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `projects:use` scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The project or session is not one of your app’s."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`invalid_cursor`: `after` is not a cursor this route returned."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use"
+            ]
+          }
+        ],
+        "summary": "Read a session's stored events",
+        "tags": [
+          "Events"
+        ]
+      }
+    },
+    "/external/v1/projects/{id}/sessions/{sid}/messages": {
+      "post": {
+        "description": "Records the message and starts a run on the model it names. Needs the\n`models:use` scope. Use the same `dedupe_id` when you retry.",
+        "operationId": "send_message",
+        "parameters": [
+          {
+            "description": "The project id from `GET /external/v1/project`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of a session your app opened.",
+            "in": "path",
+            "name": "sid",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SentMessage"
+                }
+              }
+            },
+            "description": "The message is recorded."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The path, query or JSON body could not be parsed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `models:use` scope (`models_scope_required`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The project or session is not one of your app’s."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`session_archived`: open the key again for a new session."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not `application/json`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`unknown_model`, `invalid_effort`, `empty_message` or `message_too_large`. In plain text: A body field is missing or has the wrong type."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`busy`: retry shortly with the same `dedupe_id`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use",
+              "models:use"
+            ]
+          }
+        ],
+        "summary": "Send a message",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/external/v1/projects/{id}/sessions/{sid}/stream": {
+      "get": {
+        "description": "Server-sent events of one session your app opened and of the subagents\nunder it. A keep-alive is sent every 15 seconds. The stream ends before the\naccess token expires.",
+        "operationId": "session_stream",
+        "parameters": [
+          {
+            "description": "The project id from `GET /external/v1/project`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of a session your app opened.",
+            "in": "path",
+            "name": "sid",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/Event"
+                }
+              }
+            },
+            "description": "A server-sent event stream. The `data` of each event is one `Event` as JSON, and the SSE event name is its `type`."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The path, query or JSON body could not be parsed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `projects:use` scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The project or session is not one of your app’s."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use"
+            ]
+          }
+        ],
+        "summary": "Stream a session's events",
+        "tags": [
+          "Events"
+        ]
+      }
+    },
+    "/external/v1/projects/{id}/sessions/{sid}/tool-results/{call_id}": {
+      "post": {
+        "deprecated": true,
+        "description": "Serve your tools from an MCP server instead, and pass it as `mcp` when you\nopen a session.\n\nGives your result for a `tool_call` event. If the call has already ended,\nthe result is told to the session as a notice and `late` is `true`.",
+        "operationId": "tool_result",
+        "parameters": [
+          {
+            "description": "The project id from `GET /external/v1/project`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `session_id` of the `tool_call` event, or the session your app opened above it.",
+            "in": "path",
+            "name": "sid",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `call_id` of the `tool_call` event.",
+            "in": "path",
+            "name": "call_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolResultBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakenResult"
+                }
+              }
+            },
+            "description": "The result is accepted."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The path, query or JSON body could not be parsed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `projects:use` scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such call in this session, or the project is not your app’s."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`already_answered`."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`result_too_large`."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not `application/json`."
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "A body field is missing or has the wrong type."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use"
+            ]
+          }
+        ],
+        "summary": "Answer a tool call",
+        "tags": [
+          "Tools"
+        ]
+      }
+    },
+    "/external/v1/projects/{id}/stream": {
+      "get": {
+        "description": "Server-sent events of every session in the project, subagents included. A\nkeep-alive is sent every 15 seconds. The stream ends before the access\ntoken expires.",
+        "operationId": "project_stream",
+        "parameters": [
+          {
+            "description": "The project id from `GET /external/v1/project`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/Event"
+                }
+              }
+            },
+            "description": "A server-sent event stream. The `data` of each event is one `Event` as JSON, and the SSE event name is its `type`."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The path, query or JSON body could not be parsed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `projects:use` scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The project is not your app’s."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use"
+            ]
+          }
+        ],
+        "summary": "Stream a project's events",
+        "tags": [
+          "Events"
+        ]
+      }
+    },
+    "/external/v1/projects/{id}/tools": {
+      "put": {
+        "deprecated": true,
+        "description": "Serve your tools from an MCP server instead, and pass it as `mcp` when you\nopen a session.\n\nReplaces the whole toolset with the array in the body: up to 64 tools and\n64 KiB. A session uses the new tools from its next run.",
+        "operationId": "put_tools",
+        "parameters": [
+          {
+            "description": "The project id from `GET /external/v1/project`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "items": {
+                  "$ref": "#/components/schemas/IntegrationTool"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplacedTools"
+                }
+              }
+            },
+            "description": "The toolset is stored."
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The path, query or JSON body could not be parsed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The access token is missing, invalid or no longer active."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            },
+            "description": "The token lacks the `projects:use` scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The project is not your app’s."
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not `application/json`."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`tools-invalid`: `errors` lists each problem. In plain text: A body field is missing or has the wrong type."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Faber cannot answer right now. Try again."
+          }
+        },
+        "security": [
+          {
+            "accessToken": [
+              "projects:use"
+            ]
+          }
+        ],
+        "summary": "Replace your app's tools",
+        "tags": [
+          "Tools"
+        ]
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "https://faber.panit.dev"
+    }
+  ]
+}
