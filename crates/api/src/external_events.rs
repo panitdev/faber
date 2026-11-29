@@ -1,4 +1,5 @@
-//! The events an app reads from the external API's streams, version 1.
+//! The events an app reads from the external API, version 1: from its
+//! streams, and from what a session has stored ([`crate::external_history`]).
 //!
 //! These are the UI's run events (`GET /api/sessions/{id}/stream`) seen from
 //! outside: the same source, re-expressed in a shape of their own so that
@@ -281,18 +282,19 @@ fn body_of(source: Source, kind: &str, payload: &Value) -> Option<Body> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }),
-        KIND_RUN_END => Some(Body::RunEnd {
+        _ => Some(Body::RunEnd {
             source,
-            outcome: Outcome::Finished,
+            outcome: outcome_of(kind)?,
         }),
-        KIND_RUN_ERROR => Some(Body::RunEnd {
-            source,
-            outcome: Outcome::Failed,
-        }),
-        KIND_RUN_INTERRUPTED => Some(Body::RunEnd {
-            source,
-            outcome: Outcome::Stopped,
-        }),
+    }
+}
+
+/// How a run ended, for the kind of a run's terminal event.
+pub fn outcome_of(kind: &str) -> Option<Outcome> {
+    match kind {
+        KIND_RUN_END => Some(Outcome::Finished),
+        KIND_RUN_ERROR => Some(Outcome::Failed),
+        KIND_RUN_INTERRUPTED => Some(Outcome::Stopped),
         _ => None,
     }
 }

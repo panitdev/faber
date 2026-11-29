@@ -29,6 +29,7 @@ mod environments;
 mod error;
 mod external;
 mod external_events;
+mod external_history;
 mod external_sessions;
 mod external_stream;
 mod inbox;

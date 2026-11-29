@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use axum::{
     Extension, Json, Router,
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Query, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -41,9 +41,16 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    auth::SurgeIdentity, config::ExternalSettings, error::AppError, external_events,
-    external_sessions, external_stream, integration, managed, mcp_connections, model_choice,
-    models::user::User, plugins::daemon::BindingKey, remote_tools, state::AppState,
+    auth::SurgeIdentity,
+    config::ExternalSettings,
+    error::AppError,
+    external_events, external_history, external_sessions, external_stream, integration, managed,
+    mcp_connections, model_choice,
+    models::{now_epoch, user::User},
+    plugins::daemon::BindingKey,
+    remote_tools,
+    routes::clamp_limit,
+    state::AppState,
 };
 
 /// Everything on an app's managed project for this user.
@@ -337,6 +344,7 @@ pub fn v1_routes() -> Router<AppState> {
         .route("/projects/{id}/sessions/{sid}/messages", post(send_message))
         .route("/projects/{id}/sessions/{sid}", delete(archive_session))
         .route("/projects/{id}/stream", get(project_stream))
+        .route("/projects/{id}/sessions/{sid}/events", get(session_events))
         .route("/projects/{id}/sessions/{sid}/stream", get(session_stream))
         .route(
             "/projects/{id}/sessions/{sid}/tool-results/{call_id}",
@@ -687,6 +695,43 @@ async fn session_stream(
             )
             .await
         }
+        Err(error) => error.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    /// The `cursor` of an earlier answer; absent reads from the start.
+    after: Option<String>,
+    limit: Option<i64>,
+}
+
+/// `GET …/sessions/{sid}/events`: what a session this app opened, and the
+/// subagents under it, have stored, a page at a time, with how their runs
+/// stand. An archived session reads as any other.
+async fn session_events(
+    State(state): State<AppState>,
+    caller: ExternalCaller,
+    Path((project, session)): Path<(Uuid, Uuid)>,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    let result = async {
+        let binding = caller_binding(&state, &caller, project).await?;
+        let mut conn = state.db.get().await?;
+        external_sessions::opened(&mut conn, &binding, session).await?;
+        external_history::read(
+            &mut conn,
+            project,
+            session,
+            query.after.as_deref(),
+            clamp_limit(query.limit),
+            now_epoch(),
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(page) => Json(page).into_response(),
         Err(error) => error.into_response(),
     }
 }
